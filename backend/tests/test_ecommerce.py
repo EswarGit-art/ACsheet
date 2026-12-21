@@ -1,0 +1,264 @@
+import hashlib
+import hmac
+import json
+import unittest
+from decimal import Decimal
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+from app.core.validation import (
+    can_customer_cancel,
+    canonical_options,
+    normalize_indian_phone,
+    normalize_pin_code,
+)
+from app.main import app
+from app.services.pricing import (
+    DEFAULT_BUSINESS_CONFIG,
+    build_payment_options,
+    compute_order_totals,
+)
+
+
+class FakeResult:
+    def __init__(self, rows=None, scalar=None):
+        self._rows = rows or []
+        self._scalar = scalar
+
+    def mappings(self):
+        return self
+
+    def first(self):
+        return self._rows[0] if self._rows else None
+
+    def all(self):
+        return self._rows
+
+    def scalar_one(self):
+        return self._scalar
+
+
+class FakeConnection:
+    def __init__(self, handler):
+        self._handler = handler
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return None
+
+    def execute(self, statement, params=None):
+        return self._handler(str(statement), params or {})
+
+
+class FakeEngine:
+    def __init__(self, handler):
+        self._handler = handler
+
+    def connect(self):
+        return FakeConnection(self._handler)
+
+    def begin(self):
+        return FakeConnection(self._handler)
+
+
+class EcommerceBackendTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.client = TestClient(app)
+
+    def test_indian_phone_validation(self) -> None:
+        self.assertEqual(normalize_indian_phone("+91 98765-43210"), "9876543210")
+        self.assertEqual(normalize_indian_phone("08270479749"), "8270479749")
+        with self.assertRaises(ValueError):
+            normalize_indian_phone("1234567890")
+        with self.assertRaises(ValueError):
+            normalize_indian_phone("98765")
+
+    def test_indian_pin_validation(self) -> None:
+        self.assertEqual(normalize_pin_code("625701"), "625701")
+        with self.assertRaises(ValueError):
+            normalize_pin_code("025701")
+        with self.assertRaises(ValueError):
+            normalize_pin_code("62570")
+
+    def test_canonical_options_signature(self) -> None:
+        opts1, sig1 = canonical_options({"Colour": "Royal Blue", "Thickness": "0.45mm"})
+        opts2, sig2 = canonical_options({"thickness": "0.45mm", "colour": "Royal Blue"})
+        self.assertEqual(opts1, opts2)
+        self.assertEqual(sig1, sig2)
+
+    def test_decimal_totals_calculation(self) -> None:
+        config = {
+            **DEFAULT_BUSINESS_CONFIG,
+            "tax_enabled": True,
+            "tax_rate_percent": Decimal("18.00"),
+            "delivery_enabled": True,
+            "delivery_charge": Decimal("250.00"),
+            "free_delivery_threshold": Decimal("10000.00"),
+            "serviceable_pincodes": "625*",
+            "discount_enabled": True,
+            "discount_percent": Decimal("10.00"),
+        }
+        items = [{"unit_price": Decimal("500.00"), "quantity": 3}]
+        totals = compute_order_totals(items, config, "standard_delivery", "625701")
+        # Subtotal 1500, 10% discount = 150 -> taxable = 1350
+        # Delivery = 250, Tax 18% of 1350 = 243 -> Total = 1350 + 250 + 243 = 1843
+        self.assertEqual(totals["subtotal"], Decimal("1500.00"))
+        self.assertEqual(totals["discount_amount"], Decimal("150.00"))
+        self.assertEqual(totals["delivery_charge"], Decimal("250.00"))
+        self.assertEqual(totals["tax_amount"], Decimal("243.00"))
+        self.assertEqual(totals["total_amount"], Decimal("1843.00"))
+
+    def test_free_delivery_threshold_and_unserviceable_pincode(self) -> None:
+        config = {
+            **DEFAULT_BUSINESS_CONFIG,
+            "delivery_enabled": True,
+            "delivery_charge": Decimal("300.00"),
+            "free_delivery_threshold": Decimal("5000.00"),
+            "serviceable_pincodes": "625701,625001",
+        }
+        items = [{"unit_price": Decimal("2500.00"), "quantity": 2}]
+        totals = compute_order_totals(items, config, "standard_delivery", "625701")
+        self.assertEqual(totals["delivery_charge"], Decimal("0.00"))
+        with self.assertRaises(ValueError):
+            compute_order_totals(items, config, "standard_delivery", "600001")
+
+    def test_payment_options_never_active_without_gateway_credentials(self) -> None:
+        config = {
+            **DEFAULT_BUSINESS_CONFIG,
+            "online_card_enabled": True,
+            "upi_enabled": True,
+            "cod_enabled": True,
+            "cod_max_amount": Decimal("5000.00"),
+        }
+        with (
+            patch("app.main.settings.razorpay_key_id", ""),
+            patch("app.main.settings.razorpay_key_secret", ""),
+        ):
+            opts = {o["id"]: o for o in build_payment_options(config, Decimal("6000.00"))}
+        self.assertFalse(opts["razorpay_debit_card"]["configured"])
+        self.assertFalse(opts["razorpay_debit_card"]["eligible"])
+        self.assertEqual(opts["razorpay_debit_card"]["status_label"], "Not Configured")
+        self.assertFalse(opts["razorpay_credit_card"]["configured"])
+        self.assertFalse(opts["razorpay_upi"]["configured"])
+        self.assertFalse(opts["pay_at_shop"]["configured"])
+        self.assertFalse(opts["cod"]["eligible"])
+
+    def test_customer_cancel_rules(self) -> None:
+        self.assertTrue(can_customer_cancel("pending_confirmation", "ready_for_dispatch"))
+        self.assertTrue(can_customer_cancel("ready_for_dispatch", "ready_for_dispatch"))
+        self.assertFalse(can_customer_cancel("shipped", "ready_for_dispatch"))
+        self.assertFalse(can_customer_cancel("delivered", "ready_for_dispatch"))
+        self.assertFalse(can_customer_cancel("cancelled", "ready_for_dispatch"))
+
+    def test_guest_checkout_and_order_routes_enforce_validation_and_tokens(self) -> None:
+        # Guest checkout does not require login (422 validation when empty, not 401)
+        resp_orders = self.client.post("/api/orders", json={})
+        self.assertEqual(resp_orders.status_code, 422)
+
+        # Guest order detail requires an unpredictable token (403/422 without valid token)
+        resp_detail = self.client.get("/api/guest/orders/00000000-0000-0000-0000-000000000001")
+        self.assertEqual(resp_detail.status_code, 422)
+        resp_detail_short = self.client.get("/api/guest/orders/00000000-0000-0000-0000-000000000001?token=short")
+        self.assertEqual(resp_detail_short.status_code, 422)
+
+        # Private customer account routes remain protected
+        for method, path in (
+            ("GET", "/api/customer/me"),
+            ("GET", "/api/customer/addresses"),
+            ("GET", "/api/cart"),
+            ("GET", "/api/customer/orders"),
+        ):
+            resp = self.client.request(method, path, json={})
+            self.assertEqual(resp.status_code, 401, f"{method} {path} should require auth")
+
+    def test_admin_ecommerce_routes_require_authentication(self) -> None:
+        for method, path in (
+            ("GET", "/api/admin/payments"),
+            ("GET", "/api/admin/orders/00000000-0000-0000-0000-000000000001"),
+            ("POST", "/api/admin/orders/00000000-0000-0000-0000-000000000001/cod-collect"),
+            ("PATCH", "/api/admin/orders/00000000-0000-0000-0000-000000000001/status"),
+        ):
+            resp = self.client.request(method, path, json={})
+            self.assertEqual(resp.status_code, 401, f"{method} {path} should require admin auth")
+
+    def test_checkout_config_and_public_business_info_safe_defaults(self) -> None:
+        pub = self.client.get("/api/business/public")
+        self.assertEqual(pub.status_code, 200)
+        self.assertEqual(pub.json()["shop_name"], "OMKARA STEEL ROOFING")
+        self.assertFalse(pub.json()["razorpay_configured"])
+
+        cfg = self.client.get("/api/checkout/config")
+        self.assertEqual(cfg.status_code, 200)
+        self.assertFalse(cfg.json()["razorpay_configured"])
+
+    def test_razorpay_webhook_rejects_invalid_signature(self) -> None:
+        payload = json.dumps({"event": "payment.captured"}).encode("utf-8")
+        with patch("app.main.settings.razorpay_webhook_secret", "webhook-secret-test"):
+            resp = self.client.post(
+                "/api/payments/razorpay/webhook",
+                content=payload,
+                headers={"X-Razorpay-Signature": "invalid-sig"},
+            )
+        self.assertEqual(resp.status_code, 400)
+
+    def test_admin_cannot_manually_mark_online_order_as_paid(self) -> None:
+        class FakeClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+            async def get(self, *args, **kwargs):
+                class R:
+                    status_code = 200
+
+                    def json(self):
+                        return {"id": "00000000-0000-0000-0000-000000000010", "app_metadata": {}}
+
+                return R()
+
+        def handler(sql, params):
+            if "from public.admin_profiles" in sql:
+                return FakeResult([{"id": "00000000-0000-0000-0000-000000000010", "full_name": "Marimuthu", "email": "owner@example.com", "role": "owner", "is_active": True}])
+            if "from public.orders" in sql and "for update" in sql:
+                return FakeResult([{
+                    "id": "00000000-0000-0000-0000-000000000001",
+                    "order_number": "ORD-20261221-1234",
+                    "status": "pending_confirmation",
+                    "payment_status": "pending",
+                    "payment_method": "razorpay_card",
+                }])
+            if "from public.payments" in sql:
+                return FakeResult(scalar=False)
+            return FakeResult()
+
+        with (
+            patch("app.main.settings.supabase_url", "https://example.invalid"),
+            patch("app.main.settings.supabase_anon_key", "test-only"),
+            patch("app.main.httpx.AsyncClient", return_value=FakeClient()),
+            patch("app.main.engine", FakeEngine(handler)),
+        ):
+            resp = self.client.patch(
+                "/api/admin/orders/00000000-0000-0000-0000-000000000001/status",
+                headers={"Authorization": "Bearer test-token"},
+                json={"status": "confirmed", "payment_status": "paid"},
+            )
+        self.assertEqual(resp.status_code, 422)
+        self.assertIn("verified payment gateway transaction", resp.json()["detail"])
+
+    def test_paginated_products_without_db_returns_safe_empty(self) -> None:
+        with patch("app.main.engine", None):
+            resp = self.client.get("/api/products?paginated=true&page=1&page_size=12")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["items"], [])
+        self.assertEqual(body["total"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

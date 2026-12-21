@@ -1,0 +1,2217 @@
+import json
+import os
+import uuid
+import time
+from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from fastapi import Depends, HTTPException, Header, Request, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
+import httpx
+from typing import Any
+from decimal import Decimal
+from pydantic import BaseModel, Field
+from psycopg import errors as psycopg_errors
+
+
+class Settings(BaseSettings):
+    app_env: str = "development"
+    cors_origins: str = (
+        "http://localhost:5173,http://localhost:5174,"
+        "http://127.0.0.1:5173,http://127.0.0.1:5174"
+    )
+    database_url: str = ""
+    supabase_url: str = ""
+    supabase_anon_key: str = ""
+    supabase_service_role_key: str = ""
+    supabase_storage_bucket: str = "product-images"
+    groq_api_key: str = ""
+    groq_model: str = "llama-3.3-70b-versatile"
+    ai_provider: str = ""
+    ai_api_key: str = ""
+    ai_model: str = ""
+    ai_base_url: str = ""
+    bootstrap_secret: str = ""
+    razorpay_key_id: str = ""
+    razorpay_key_secret: str = ""
+    razorpay_webhook_secret: str = ""
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from_email: str = ""
+
+    model_config = SettingsConfigDict(
+        env_file=os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env"),
+        extra="ignore",
+    )
+
+
+settings = Settings()
+cors_origins = [
+    origin.strip()
+    for origin in settings.cors_origins.split(",")
+    if origin.strip()
+]
+
+
+def sqlalchemy_database_url(database_url: str) -> str:
+    database_url = database_url.strip()
+    if database_url.startswith("postgres://"):
+        return "postgresql+psycopg://" + database_url[len("postgres://"):]
+    if database_url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + database_url[len("postgresql://"):]
+    return database_url
+
+
+if settings.app_env.lower() == "production":
+    cors_origins = list(dict.fromkeys([
+        *cors_origins,
+        "https://roofverse.com",
+        "https://www.roofverse.com",
+    ]))
+
+app = FastAPI(title="ROOFVERSE AI API", version="1.0.0")
+
+uploads_root = Path(__file__).resolve().parents[1] / "uploads"
+uploads_root.mkdir(parents=True, exist_ok=True)
+app.mount("/uploads", StaticFiles(directory=str(uploads_root)), name="uploads")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=cors_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.exception_handler(SQLAlchemyError)
+async def sqlalchemy_exception_handler(request, exc: SQLAlchemyError):
+    from fastapi.responses import JSONResponse
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"detail": "Database operation unavailable. Verify Supabase configuration and migration status."},
+    )
+
+engine: Engine | None = None
+if settings.database_url:
+    engine = create_engine(sqlalchemy_database_url(settings.database_url), pool_pre_ping=True)
+
+security = HTTPBearer(auto_error=False)
+
+ai_rate_windows: dict[str, list[float]] = {}
+
+
+def ai_configuration() -> dict[str, str]:
+    provider = (
+        settings.ai_provider.strip().lower()
+        or ("groq" if settings.groq_api_key else "")
+    )
+    api_key = settings.ai_api_key or settings.groq_api_key
+    model = settings.ai_model or (settings.groq_model if provider == "groq" else "")
+    base_url = settings.ai_base_url
+    return {
+        "provider": provider,
+        "api_key": api_key,
+        "model": model,
+        "base_url": base_url,
+    }
+
+
+def ai_chat_url(config: dict[str, str]) -> str:
+    provider = config["provider"]
+    base_url = config["base_url"].rstrip("/")
+    if provider == "groq":
+        return "https://api.groq.com/openai/v1/chat/completions"
+    if provider == "openrouter":
+        return base_url or "https://openrouter.ai/api/v1/chat/completions"
+    if provider == "huggingface":
+        return base_url or "https://router.huggingface.co/v1/chat/completions"
+    return f"{base_url}/chat/completions" if base_url else ""
+
+
+async def call_ai_provider(
+    messages: list[dict[str, str]],
+) -> dict[str, Any]:
+    config = ai_configuration()
+    provider = config["provider"]
+    api_key = config["api_key"]
+    model = config["model"]
+    if provider not in {"groq", "openrouter", "huggingface", "openai_compatible"}:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="A supported cloud AI provider is not configured.",
+        )
+    if not api_key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI provider is not configured.",
+        )
+    if not model:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI model is not configured for the selected provider.",
+        )
+    url = ai_chat_url(config)
+    if not url:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI provider base URL is not configured.",
+        )
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    if provider == "openrouter":
+        headers["HTTP-Referer"] = "https://roofverse.com"
+        headers["X-Title"] = "ROOFVERSE AI"
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(
+                url,
+                headers=headers,
+                json={"model": model, "messages": messages, "temperature": 0.2},
+            )
+    except httpx.TimeoutException:
+        raise HTTPException(status_code=504, detail="AI provider request timed out.")
+    except httpx.RequestError:
+        raise HTTPException(status_code=502, detail="AI provider is temporarily unavailable.")
+    if response.status_code == 401:
+        raise HTTPException(status_code=502, detail="AI provider rejected the configured API key.")
+    if response.status_code == 404:
+        raise HTTPException(status_code=502, detail="Configured AI model or provider endpoint was not found.")
+    if response.status_code >= 400:
+        raise HTTPException(status_code=502, detail="AI provider request failed.")
+    try:
+        data = response.json()
+    except ValueError:
+        raise HTTPException(status_code=502, detail="AI provider returned an invalid response.")
+    try:
+        content = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise HTTPException(status_code=502, detail="AI provider returned an invalid response.")
+    if not isinstance(content, str) or not content.strip():
+        raise HTTPException(status_code=502, detail="AI provider returned an empty response.")
+    return {"provider": provider, "model": model, "content": content.strip()}
+
+
+def public_database(request: Request) -> Engine:
+    authorization = request.headers.get("authorization", "")
+    if not authorization.startswith("Bearer ") and engine is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required.",
+        )
+    if engine is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database integration pending: DATABASE_URL is not configured.",
+        )
+    return engine
+
+
+def optional_database() -> Engine | None:
+    return engine
+
+
+async def get_supabase_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(security),
+) -> dict[str, Any]:
+    if credentials is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
+    if not settings.supabase_url or not settings.supabase_anon_key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Supabase authentication is not configured.",
+        )
+
+    base_url = settings.supabase_url.rstrip("/")
+    async with httpx.AsyncClient(timeout=10) as client:
+        response = await client.get(
+            f"{base_url}/auth/v1/user",
+            headers={
+                "Authorization": f"Bearer {credentials.credentials}",
+                "apikey": settings.supabase_anon_key,
+            },
+        )
+    if response.status_code != 200:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired session.")
+    return response.json()
+
+
+async def get_admin_profile(
+    user: dict[str, Any] = Depends(get_supabase_user),
+) -> dict[str, Any]:
+    if (user.get("app_metadata") or {}).get("password_change_required"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Change the temporary password before accessing administrator features.",
+        )
+    if engine is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database integration pending.",
+        )
+    with engine.connect() as connection:
+        profile = connection.execute(
+            text(
+                """
+                select id::text, full_name, email, role, is_active
+                from public.admin_profiles
+                where id = :user_id
+                """
+            ),
+            {"user_id": user["id"]},
+        ).mappings().first()
+    if (
+        profile is None
+        or not profile["is_active"]
+        or profile["role"] not in {"admin", "owner"}
+    ):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Active administrator access required.")
+    return dict(profile)
+
+
+@app.get("/api/auth/bootstrap/status")
+def bootstrap_status(db: Engine | None = Depends(optional_database)) -> dict[str, bool]:
+    if db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database integration is required to verify owner setup status.",
+        )
+    with db.connect() as connection:
+        owner = connection.execute(
+            text(
+                """
+                select exists (
+                    select 1
+                    from public.admin_profiles
+                    where role = 'owner'
+                )
+                """
+            )
+        ).scalar_one()
+    return {"owner_exists": bool(owner)}
+
+
+class OwnerBootstrapRequest(BaseModel):
+    email: str = Field(min_length=3)
+    password: str = Field(min_length=12)
+    full_name: str = Field(min_length=1)
+
+
+@app.post("/api/auth/bootstrap/setup")
+async def bootstrap_owner(
+    payload: OwnerBootstrapRequest,
+    x_bootstrap_secret: str = Header(..., alias="X-Roofverse-Bootstrap-Secret"),
+) -> dict[str, Any]:
+    if not settings.bootstrap_secret:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Owner bootstrap is not configured.",
+        )
+    if not settings.supabase_url or not settings.supabase_service_role_key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Supabase service configuration is required.",
+        )
+    if x_bootstrap_secret != settings.bootstrap_secret:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid bootstrap secret.")
+    if engine is None:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Database is not configured.")
+
+    base_url = settings.supabase_url.rstrip("/")
+    with engine.begin() as connection:
+        connection.execute(
+            text("select pg_advisory_xact_lock(hashtext('roofverse-owner-bootstrap'))")
+        )
+        owner_exists = connection.execute(
+            text(
+                """
+                select exists (
+                    select 1
+                    from public.admin_profiles
+                    where role = 'owner'
+                )
+                """
+            )
+        ).scalar_one()
+        if owner_exists:
+            raise HTTPException(status_code=409, detail="An owner profile already exists.")
+
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                response = await client.post(
+                    f"{base_url}/auth/v1/admin/users",
+                    headers={
+                        "apikey": settings.supabase_service_role_key,
+                        "Authorization": f"Bearer {settings.supabase_service_role_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "email": payload.email,
+                        "password": payload.password,
+                        "email_confirm": True,
+                        "user_metadata": {"full_name": payload.full_name},
+                    },
+                )
+                if response.status_code not in {200, 201}:
+                    raise HTTPException(status_code=502, detail="Supabase Auth could not create the owner account.")
+                user = response.json()
+                user_id = user.get("id")
+                if not user_id:
+                    raise HTTPException(status_code=502, detail="Supabase Auth returned an invalid owner response.")
+                app_metadata = dict(user.get("app_metadata") or {})
+                app_metadata["password_change_required"] = True
+                metadata_response = await client.put(
+                    f"{base_url}/auth/v1/admin/users/{user_id}",
+                    headers={
+                        "apikey": settings.supabase_service_role_key,
+                        "Authorization": f"Bearer {settings.supabase_service_role_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={"app_metadata": app_metadata},
+                )
+                if metadata_response.status_code not in {200, 204}:
+                    cleanup_response = await client.delete(
+                        f"{base_url}/auth/v1/admin/users/{user_id}",
+                        headers={
+                            "apikey": settings.supabase_service_role_key,
+                            "Authorization": f"Bearer {settings.supabase_service_role_key}",
+                        },
+                    )
+                    if cleanup_response.status_code not in {200, 204}:
+                        raise HTTPException(
+                            status_code=status.HTTP_502_BAD_GATEWAY,
+                            detail="Owner bootstrap could not secure the new Auth account; an unlinked account may need administrator recovery.",
+                        )
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail="Owner bootstrap could not enable mandatory first-login password change.",
+                    )
+        except httpx.TimeoutException:
+            raise HTTPException(
+                status_code=504,
+                detail="Owner bootstrap timed out. Verify the Auth user in Supabase before retrying.",
+            )
+        except httpx.RequestError:
+            raise HTTPException(
+                status_code=502,
+                detail="Owner bootstrap could not confirm the Supabase Auth result. Verify the Auth user before retrying.",
+            )
+        connection.execute(
+            text(
+                """
+                insert into public.admin_profiles (
+                    id, full_name, email, role, is_active
+                )
+                values (
+                    cast(:id as uuid), :full_name, :email, 'owner', true
+                )
+                on conflict (id) do update
+                set full_name = excluded.full_name,
+                    email = excluded.email,
+                    role = 'owner',
+                    is_active = true,
+                    updated_at = timezone('utc', now())
+                """
+            ),
+            {
+                "id": user_id,
+                "full_name": payload.full_name,
+                "email": payload.email,
+            },
+        )
+    return {"status": "owner_created", "user_id": user_id}
+
+
+@app.get("/")
+def read_root() -> dict[str, str]:
+    return {"name": "ROOFVERSE AI API", "version": "1.0.0"}
+
+
+@app.get("/health")
+def health_check() -> dict[str, str]:
+    return {"status": "healthy"}
+
+
+@app.get("/health/database")
+def database_health(db: Engine = Depends(public_database)) -> dict[str, str]:
+    with db.connect() as connection:
+        connection.execute(text("select 1"))
+    return {"status": "healthy", "database": "connected"}
+
+
+@app.get("/health/config")
+def configuration_health() -> dict[str, str | bool]:
+    ai_config = ai_configuration()
+    return {
+        "environment": settings.app_env,
+        "database_configured": bool(settings.database_url),
+        "supabase_auth_configured": bool(settings.supabase_url and settings.supabase_anon_key),
+        "groq_configured": bool(settings.groq_api_key),
+        "service_role_configured": bool(settings.supabase_service_role_key),
+        "ai_provider": ai_config["provider"] or "not_configured",
+        "ai_model_configured": bool(ai_config["model"]),
+        "razorpay_configured": bool(settings.razorpay_key_id and settings.razorpay_key_secret),
+    }
+
+
+class LoginRequest(BaseModel):
+    identifier: str = Field(min_length=1, max_length=255)
+    password: str = Field(min_length=1)
+
+
+class RefreshSessionRequest(BaseModel):
+    refresh_token: str = Field(min_length=1)
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str = Field(min_length=1)
+    new_password: str = Field(min_length=12)
+
+
+@app.post("/api/auth/login")
+async def login(payload: LoginRequest) -> dict[str, Any]:
+    if not settings.supabase_url or not settings.supabase_anon_key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Secure admin authentication is pending Supabase configuration.",
+        )
+    identifier = payload.identifier.strip()
+    if not identifier:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid account identifier or password.")
+    auth_email = identifier
+    if "@" not in identifier:
+        if engine is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Database integration is required to resolve the account display name.",
+            )
+        with engine.connect() as connection:
+            matches = connection.execute(
+                text(
+                    """
+                    select email
+                    from public.admin_profiles
+                    where lower(btrim(full_name)) = lower(btrim(:identifier))
+                    """
+                ),
+                {"identifier": identifier},
+            ).mappings().all()
+        if len(matches) != 1 or not (matches[0]["email"] or "").strip():
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid account identifier or password.")
+        auth_email = matches[0]["email"].strip()
+    base_url = settings.supabase_url.rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.post(
+                f"{base_url}/auth/v1/token?grant_type=password",
+                headers={
+                    "apikey": settings.supabase_anon_key,
+                    "Content-Type": "application/json",
+                },
+                json={"email": auth_email, "password": payload.password},
+            )
+    except httpx.TimeoutException:
+        raise HTTPException(status_code=504, detail="Supabase login request timed out.")
+    except httpx.RequestError:
+        raise HTTPException(status_code=502, detail="Supabase authentication is temporarily unavailable.")
+    if response.status_code != 200:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid account identifier or password.")
+    data = response.json()
+    user = data.get("user")
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid authentication response.")
+    if engine is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database integration is required to authorize administrator access.",
+        )
+    with engine.connect() as connection:
+        profile = connection.execute(
+            text(
+                """
+                select id::text, full_name, email, role, is_active
+                from public.admin_profiles
+                where id = :user_id
+                """
+            ),
+            {"user_id": user["id"]},
+        ).mappings().first()
+    if profile is None or not profile["is_active"] or profile["role"] not in {"admin", "owner"}:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Active administrator access required.")
+    return {
+        "access_token": data["access_token"],
+        "refresh_token": data.get("refresh_token"),
+        "expires_in": data.get("expires_in"),
+        "token_type": data.get("token_type", "bearer"),
+        "user": user,
+        "profile": dict(profile),
+        "password_change_required": bool(
+            (user.get("app_metadata") or {}).get("password_change_required")
+        ),
+    }
+
+
+@app.post("/api/auth/refresh")
+async def refresh_session(payload: RefreshSessionRequest) -> dict[str, Any]:
+    if not settings.supabase_url or not settings.supabase_anon_key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Supabase authentication is not configured.",
+        )
+    base_url = settings.supabase_url.rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.post(
+                f"{base_url}/auth/v1/token?grant_type=refresh_token",
+                headers={
+                    "apikey": settings.supabase_anon_key,
+                    "Content-Type": "application/json",
+                },
+                json={"refresh_token": payload.refresh_token},
+            )
+    except httpx.TimeoutException:
+        raise HTTPException(status_code=504, detail="Supabase session refresh timed out.")
+    except httpx.RequestError:
+        raise HTTPException(status_code=502, detail="Supabase authentication is temporarily unavailable.")
+    if response.status_code != 200:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session refresh failed.")
+    data = response.json()
+    user = data.get("user")
+    if user is None or not data.get("access_token"):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid session refresh response.")
+    if engine is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database integration is required to authorize administrator access.",
+        )
+    with engine.connect() as connection:
+        profile = connection.execute(
+            text(
+                """
+                select id::text, full_name, email, role, is_active
+                from public.admin_profiles
+                where id = :user_id
+                """
+            ),
+            {"user_id": user["id"]},
+        ).mappings().first()
+    if profile is None or not profile["is_active"] or profile["role"] not in {"admin", "owner"}:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Active administrator access required.")
+    return {
+        "access_token": data["access_token"],
+        "refresh_token": data.get("refresh_token") or payload.refresh_token,
+        "expires_in": data.get("expires_in"),
+        "token_type": data.get("token_type", "bearer"),
+        "user": user,
+        "profile": dict(profile),
+    }
+
+
+@app.post("/api/auth/logout")
+async def logout(credentials: HTTPAuthorizationCredentials | None = Depends(security)) -> dict[str, str]:
+    if credentials is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
+    if not settings.supabase_url or not settings.supabase_anon_key:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Supabase authentication is not configured.")
+    base_url = settings.supabase_url.rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.post(
+                f"{base_url}/auth/v1/logout",
+                headers={
+                    "Authorization": f"Bearer {credentials.credentials}",
+                    "apikey": settings.supabase_anon_key,
+                },
+            )
+    except httpx.TimeoutException:
+        raise HTTPException(status_code=504, detail="Supabase logout request timed out.")
+    except httpx.RequestError:
+        raise HTTPException(status_code=502, detail="Supabase logout service is unavailable.")
+    if response.status_code not in {200, 204}:
+        raise HTTPException(status_code=502, detail="Supabase could not revoke the session.")
+    return {"status": "success", "detail": "Server session revoked."}
+
+
+@app.post("/api/auth/password/change")
+async def change_password(
+    payload: PasswordChangeRequest,
+    credentials: HTTPAuthorizationCredentials | None = Depends(security),
+) -> dict[str, str]:
+    if credentials is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
+    if not settings.supabase_url or not settings.supabase_anon_key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Supabase authentication is not configured.",
+        )
+    base_url = settings.supabase_url.rstrip("/")
+    async with httpx.AsyncClient(timeout=20) as client:
+        user_response = await client.get(
+            f"{base_url}/auth/v1/user",
+            headers={
+                "Authorization": f"Bearer {credentials.credentials}",
+                "apikey": settings.supabase_anon_key,
+            },
+        )
+        if user_response.status_code != 200:
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        user = user_response.json()
+        password_change_required = bool(
+            (user.get("app_metadata") or {}).get("password_change_required")
+        )
+        if password_change_required and not settings.supabase_service_role_key:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Secure password-change enforcement is not configured.",
+            )
+        email = user.get("email")
+        if not email:
+            raise HTTPException(status_code=400, detail="Account email is unavailable.")
+        verification = await client.post(
+            f"{base_url}/auth/v1/token?grant_type=password",
+            headers={
+                "apikey": settings.supabase_anon_key,
+                "Content-Type": "application/json",
+            },
+            json={"email": email, "password": payload.current_password},
+        )
+        if verification.status_code != 200:
+            raise HTTPException(status_code=400, detail="Current password is incorrect.")
+        response = await client.put(
+            f"{base_url}/auth/v1/user",
+            headers={
+                "Authorization": f"Bearer {credentials.credentials}",
+                "apikey": settings.supabase_anon_key,
+                "Content-Type": "application/json",
+            },
+            json={"password": payload.new_password},
+        )
+    if response.status_code not in {200, 204}:
+        raise HTTPException(status_code=400, detail="Password change could not be completed.")
+    if password_change_required:
+        app_metadata = dict(user.get("app_metadata") or {})
+        app_metadata["password_change_required"] = False
+        async with httpx.AsyncClient(timeout=20) as client:
+            metadata_response = await client.put(
+                f"{base_url}/auth/v1/admin/users/{user['id']}",
+                headers={
+                    "apikey": settings.supabase_service_role_key,
+                    "Authorization": f"Bearer {settings.supabase_service_role_key}",
+                    "Content-Type": "application/json",
+                },
+                json={"app_metadata": app_metadata},
+            )
+        if metadata_response.status_code not in {200, 204}:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Password changed, but first-login enforcement could not be cleared. Retry the password change or contact the administrator.",
+            )
+    return {"status": "password_changed"}
+
+
+@app.get("/api/auth/me")
+async def auth_me(
+    user: dict[str, Any] = Depends(get_supabase_user),
+    db: Engine = Depends(public_database),
+) -> dict[str, Any]:
+    with db.connect() as connection:
+        profile = connection.execute(
+            text(
+                """
+                select id::text, full_name, email, role, is_active
+                from public.admin_profiles
+                where id = :user_id
+                """
+            ),
+            {"user_id": user["id"]},
+        ).mappings().first()
+    if profile is None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Administrator profile missing.")
+    if not profile["is_active"]:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Administrator account is inactive.")
+    if profile["role"] not in {"admin", "owner"}:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Administrator role required.")
+    return {
+        "user": user,
+        "profile": dict(profile),
+        "password_change_required": bool(
+            (user.get("app_metadata") or {}).get("password_change_required")
+        ),
+    }
+
+
+@app.get("/api/categories")
+def list_public_categories(db: Engine | None = Depends(optional_database)) -> list[dict[str, Any]]:
+    if engine is None:
+        return []
+    assert db is not None
+    with db.connect() as connection:
+        rows = connection.execute(
+            text(
+                """
+                select id::text, name, slug, description, image_url, display_order
+                from public.categories
+                where is_active = true
+                order by display_order asc, name asc
+                """
+            )
+        ).mappings().all()
+    return [dict(row) for row in rows]
+
+
+@app.get("/api/products")
+def list_public_products(
+    search: str | None = None,
+    category: str | None = None,
+    brand: str | None = None,
+    sort: str = "name_asc",
+    availability: str = "all",
+    purchasable_only: bool = False,
+    paginated: bool = False,
+    page: int = 1,
+    page_size: int = 12,
+    db: Engine | None = Depends(optional_database),
+) -> Any:
+    from app.core.validation import expand_category_slugs
+
+    if engine is None:
+        if paginated:
+            return {"items": [], "total": 0, "page": 1, "page_size": page_size, "total_pages": 0}
+        return []
+    assert db is not None
+    order_clause = "p.product_name asc"
+    if sort == "price_asc":
+        order_clause = "p.price asc nulls last, p.product_name asc"
+    elif sort == "price_desc":
+        order_clause = "p.price desc nulls last, p.product_name asc"
+    elif sort == "newest":
+        order_clause = "p.created_at desc, p.product_name asc"
+
+    safe_page = max(1, page)
+    safe_page_size = max(1, min(60, page_size))
+    offset = (safe_page - 1) * safe_page_size
+    category_slugs = expand_category_slugs(category)
+    clean_category = category.strip().lower() if category and category.strip() else None
+
+    with db.connect() as connection:
+        category_filter_sql = "true"
+        if clean_category:
+            category_filter_sql = "(lower(c.slug) = any(:category_slugs) or c.id::text = :clean_category)"
+
+        availability_sql = "true"
+        if availability == "in_stock":
+            availability_sql = "p.stock_quantity > 0"
+        elif availability == "purchasable" or purchasable_only:
+            availability_sql = "(p.is_purchasable = true and p.price is not null and p.stock_quantity > 0)"
+
+        where_sql = f"""
+            where p.is_active = true
+              and p.is_available = true
+              and (:search is null or p.product_name ilike '%' || :search || '%' or coalesce(p.brand, '') ilike '%' || :search || '%' or coalesce(c.name, '') ilike '%' || :search || '%')
+              and {category_filter_sql}
+              and (:brand is null or lower(p.brand) = lower(:brand))
+              and {availability_sql}
+        """
+        params = {
+            "search": search.strip() if search and search.strip() else None,
+            "category_slugs": category_slugs,
+            "clean_category": clean_category,
+            "brand": brand.strip() if brand and brand.strip() else None,
+            "limit": safe_page_size,
+            "offset": offset,
+        }
+        if paginated:
+            total = connection.execute(
+                text(
+                    f"""
+                    select count(*)
+                    from public.products p
+                    left join public.categories c on c.id = p.category_id
+                    {where_sql}
+                    """
+                ),
+                params,
+            ).scalar_one()
+            rows = connection.execute(
+                text(
+                    f"""
+                    select p.id::text, p.product_name, p.slug, p.sku, p.unit, p.brand,
+                           p.thickness, p.length, p.width, p.colour, p.price,
+                           p.description, p.image_url, p.stock_quantity,
+                           p.is_available, p.is_purchasable, p.variants,
+                           c.name as category_name, c.slug as category_slug
+                    from public.products p
+                    left join public.categories c on c.id = p.category_id
+                    {where_sql}
+                    order by {order_clause}
+                    limit :limit offset :offset
+                    """
+                ),
+                params,
+            ).mappings().all()
+            total_pages = (int(total) + safe_page_size - 1) // safe_page_size if total else 0
+            return {
+                "items": [dict(row) for row in rows],
+                "total": int(total),
+                "page": safe_page,
+                "page_size": safe_page_size,
+                "total_pages": total_pages,
+            }
+
+        rows = connection.execute(
+            text(
+                f"""
+                select p.id::text, p.product_name, p.slug, p.sku, p.unit, p.brand,
+                       p.thickness, p.length, p.width, p.colour, p.price,
+                       p.description, p.image_url, p.stock_quantity,
+                       p.is_available, p.is_purchasable, p.variants,
+                       c.name as category_name, c.slug as category_slug
+                from public.products p
+                left join public.categories c on c.id = p.category_id
+                {where_sql}
+                order by {order_clause}
+                """
+            ),
+            params,
+        ).mappings().all()
+    return [dict(row) for row in rows]
+
+
+@app.get("/api/products/{product_id}")
+def get_public_product(product_id: str, db: Engine | None = Depends(optional_database)) -> dict[str, Any]:
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database integration pending.")
+    with db.connect() as connection:
+        row = connection.execute(
+            text(
+                """
+                select p.id::text, p.category_id::text, p.product_name, p.slug, p.sku, p.unit,
+                       p.brand, p.thickness, p.length, p.width, p.colour, p.price,
+                       p.description, p.image_url, p.stock_quantity, p.is_available,
+                       p.is_purchasable, p.variants,
+                       c.name as category_name, c.slug as category_slug
+                from public.products p
+                left join public.categories c on c.id = p.category_id
+                where p.id = cast(:product_id as uuid)
+                  and p.is_active = true
+                  and p.is_available = true
+                """
+            ),
+            {"product_id": product_id},
+        ).mappings().first()
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found.")
+
+        images = connection.execute(
+            text(
+                """
+                select id::text, image_url, alt_text, sort_order, is_primary
+                from public.product_images
+                where product_id = cast(:product_id as uuid)
+                order by is_primary desc, sort_order asc, created_at asc
+                """
+            ),
+            {"product_id": product_id},
+        ).mappings().all()
+
+        related = connection.execute(
+            text(
+                """
+                select p.id::text, p.product_name, p.slug, p.brand, p.price,
+                       p.image_url, p.stock_quantity, p.is_available, p.is_purchasable,
+                       c.name as category_name, c.slug as category_slug
+                from public.products p
+                left join public.categories c on c.id = p.category_id
+                where p.id <> cast(:product_id as uuid)
+                  and p.is_active = true
+                  and p.is_available = true
+                  and (:category_id is null or p.category_id = cast(:category_id as uuid))
+                order by p.product_name
+                limit 4
+                """
+            ),
+            {"product_id": product_id, "category_id": row["category_id"]},
+        ).mappings().all()
+
+    result = dict(row)
+    result["images"] = [dict(img) for img in images]
+    result["related_products"] = [dict(rel) for rel in related]
+    return result
+
+
+class CategoryPayload(BaseModel):
+    name: str
+    slug: str
+    description: str | None = None
+    image_url: str | None = None
+    display_order: int = 0
+    is_active: bool = True
+
+
+@app.get("/api/admin/categories")
+def admin_categories(
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> list[dict[str, Any]]:
+    with db.connect() as connection:
+        rows = connection.execute(
+            text(
+                """
+                select id::text, name, slug, description, image_url, display_order, is_active, created_at
+                from public.categories
+                order by display_order asc, name asc
+                """
+            )
+        ).mappings().all()
+    return [dict(row) for row in rows]
+
+
+class BrandPayload(BaseModel):
+    name: str
+    slug: str
+    description: str | None = None
+    logo_url: str | None = None
+    is_active: bool = True
+
+
+@app.get("/api/brands")
+def public_brands(db: Engine | None = Depends(optional_database)) -> list[dict[str, Any]]:
+    if db is None:
+        return []
+    try:
+        with db.connect() as connection:
+            rows = connection.execute(
+                text(
+                    """
+                    select id::text, name, slug, description, logo_url
+                    from public.brands
+                    where is_active = true
+                    order by name
+                    """
+                )
+            ).mappings().all()
+    except psycopg_errors.UndefinedTable:
+        return []
+    return [dict(row) for row in rows]
+
+
+@app.get("/api/admin/brands")
+def admin_brands(
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> list[dict[str, Any]]:
+    try:
+        with db.connect() as connection:
+            rows = connection.execute(
+                text(
+                    """
+                    select id::text, name, slug, description, logo_url, is_active
+                    from public.brands
+                    order by name
+                    """
+                )
+            ).mappings().all()
+    except psycopg_errors.UndefinedTable:
+        raise HTTPException(status_code=503, detail="Brand schema migration is pending.")
+    return [dict(row) for row in rows]
+
+
+@app.post("/api/admin/brands")
+def create_brand(
+    payload: BrandPayload,
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> dict[str, Any]:
+    try:
+        with db.begin() as connection:
+            row = connection.execute(
+                text(
+                    """
+                    insert into public.brands (name, slug, description, logo_url, is_active)
+                    values (:name, :slug, :description, :logo_url, :is_active)
+                    returning id::text, name, slug, description, logo_url, is_active
+                    """
+                ),
+                payload.model_dump(),
+            ).mappings().first()
+    except psycopg_errors.UndefinedTable:
+        raise HTTPException(status_code=503, detail="Brand schema migration is pending.")
+    return dict(row)
+
+
+@app.put("/api/admin/brands/{brand_id}")
+def update_brand(
+    brand_id: str,
+    payload: BrandPayload,
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> dict[str, Any]:
+    try:
+        with db.begin() as connection:
+            row = connection.execute(
+                text(
+                    """
+                    update public.brands
+                    set name=:name, slug=:slug, description=:description,
+                        logo_url=:logo_url, is_active=:is_active,
+                        updated_at=timezone('utc', now())
+                    where id=cast(:brand_id as uuid)
+                    returning id::text, name, slug, description, logo_url, is_active
+                    """
+                ),
+                {**payload.model_dump(), "brand_id": brand_id},
+            ).mappings().first()
+    except psycopg_errors.UndefinedTable:
+        raise HTTPException(status_code=503, detail="Brand schema migration is pending.")
+    if row is None:
+        raise HTTPException(status_code=404, detail="Brand not found.")
+    return dict(row)
+
+
+@app.delete("/api/admin/brands/{brand_id}")
+def delete_brand(
+    brand_id: str,
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> dict[str, str]:
+    try:
+        with db.begin() as connection:
+            result = connection.execute(
+                text("delete from public.brands where id=cast(:brand_id as uuid)"),
+                {"brand_id": brand_id},
+            )
+    except psycopg_errors.UndefinedTable:
+        raise HTTPException(status_code=503, detail="Brand schema migration is pending.")
+    if result.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Brand not found.")
+    return {"status": "deleted"}
+
+
+@app.post("/api/admin/categories")
+def create_category(
+    payload: CategoryPayload,
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> dict[str, Any]:
+    with db.begin() as connection:
+        row = connection.execute(
+            text(
+                """
+                insert into public.categories (name, slug, description, image_url, display_order, is_active)
+                values (:name, :slug, :description, :image_url, :display_order, :is_active)
+                returning id::text, name, slug, description, image_url, display_order, is_active
+                """
+            ),
+            payload.model_dump(),
+        ).mappings().first()
+    return dict(row)
+
+
+@app.put("/api/admin/categories/{category_id}")
+def update_category(
+    category_id: str,
+    payload: CategoryPayload,
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> dict[str, Any]:
+    with db.begin() as connection:
+        row = connection.execute(
+            text(
+                """
+                update public.categories
+                set name=:name, slug=:slug, description=:description,
+                    image_url=:image_url, display_order=:display_order,
+                    is_active=:is_active,
+                    updated_at=timezone('utc', now())
+                where id=cast(:category_id as uuid)
+                returning id::text, name, slug, description, image_url, display_order, is_active
+                """
+            ),
+            {**payload.model_dump(), "category_id": category_id},
+        ).mappings().first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Category not found.")
+    return dict(row)
+
+
+@app.delete("/api/admin/categories/{category_id}")
+def delete_category(
+    category_id: str,
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> dict[str, str]:
+    with db.begin() as connection:
+        linked = connection.execute(
+            text("select count(*) from public.products where category_id = cast(:cid as uuid)"),
+            {"cid": category_id},
+        ).scalar_one()
+        if linked > 0:
+            raise HTTPException(
+                status_code=409,
+                detail="Category has linked products. Deactivate it instead of deleting.",
+            )
+        result = connection.execute(
+            text("delete from public.categories where id=cast(:category_id as uuid)"),
+            {"category_id": category_id},
+        )
+    if result.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Category not found.")
+    return {"status": "deleted"}
+
+
+class ProductPayload(BaseModel):
+    category_id: str | None = None
+    product_name: str
+    slug: str
+    sku: str | None = None
+    unit: str = "sheet"
+    brand: str | None = None
+    thickness: float | None = None
+    length: float | None = None
+    width: float | None = None
+    colour: str | None = None
+    price: Decimal | None = None
+    description: str | None = None
+    image_url: str | None = None
+    is_available: bool = False
+    is_purchasable: bool = False
+    is_active: bool = True
+    low_stock_threshold: int = Field(default=10, ge=0)
+    variants: dict[str, Any] = Field(default_factory=dict)
+
+
+@app.get("/api/admin/products")
+def admin_products(
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> list[dict[str, Any]]:
+    with db.connect() as connection:
+        rows = connection.execute(
+            text(
+                """
+                select p.id::text, p.product_name, p.slug, p.sku, p.unit, p.brand,
+                       p.thickness, p.length, p.width, p.colour, p.price, p.description,
+                       p.image_url, p.stock_quantity, p.low_stock_threshold,
+                       p.is_available, p.is_purchasable, p.is_active, p.variants,
+                       c.id::text as category_id, c.name as category_name
+                from public.products p
+                left join public.categories c on c.id = p.category_id
+                order by p.product_name
+                """
+            )
+        ).mappings().all()
+    return [dict(row) for row in rows]
+
+
+@app.post("/api/admin/products")
+def create_product(
+    payload: ProductPayload,
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> dict[str, Any]:
+    values = payload.model_dump()
+    values["stock_quantity"] = 0
+    values["variants"] = json.dumps(values.get("variants") or {})
+    if values.get("is_purchasable") and values.get("price") is None:
+        raise HTTPException(
+            status_code=422,
+            detail="A verified price is required before marking a product as purchasable.",
+        )
+    with db.begin() as connection:
+        row = connection.execute(
+            text(
+                """
+                insert into public.products (
+                    category_id, product_name, slug, sku, unit, brand, thickness, length, width,
+                    colour, price, description, image_url, stock_quantity, low_stock_threshold,
+                    is_available, is_purchasable, is_active, variants
+                )
+                values (
+                    cast(:category_id as uuid), :product_name, :slug, :sku, :unit, :brand, :thickness,
+                    :length, :width, :colour, :price, :description, :image_url,
+                    :stock_quantity, :low_stock_threshold, :is_available, :is_purchasable, :is_active,
+                    cast(:variants as jsonb)
+                )
+                returning id::text, product_name, slug, sku, unit, brand, price, stock_quantity,
+                          low_stock_threshold, is_available, is_purchasable, is_active
+                """
+            ),
+            values,
+        ).mappings().first()
+    return dict(row)
+
+
+@app.put("/api/admin/products/{product_id}")
+def update_product(
+    product_id: str,
+    payload: ProductPayload,
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> dict[str, Any]:
+    values = payload.model_dump()
+    values["variants"] = json.dumps(values.get("variants") or {})
+    if values.get("is_purchasable") and values.get("price") is None:
+        raise HTTPException(
+            status_code=422,
+            detail="A verified price is required before marking a product as purchasable.",
+        )
+    with db.begin() as connection:
+        row = connection.execute(
+            text(
+                """
+                update public.products
+                set category_id=cast(:category_id as uuid),
+                    product_name=:product_name, slug=:slug, sku=:sku, unit=:unit, brand=:brand,
+                    thickness=:thickness, length=:length, width=:width,
+                    colour=:colour, price=:price, description=:description,
+                    image_url=:image_url, low_stock_threshold=:low_stock_threshold,
+                    is_available=:is_available, is_purchasable=:is_purchasable, is_active=:is_active,
+                    variants=cast(:variants as jsonb),
+                    updated_at=timezone('utc', now())
+                where id=cast(:product_id as uuid)
+                returning id::text, product_name, slug, sku, unit, brand, price,
+                          stock_quantity, low_stock_threshold, is_available, is_purchasable, is_active
+                """
+            ),
+            {**values, "product_id": product_id},
+        ).mappings().first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Product not found.")
+    return dict(row)
+
+
+@app.delete("/api/admin/products/{product_id}")
+def delete_product(
+    product_id: str,
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> dict[str, str]:
+    with db.begin() as connection:
+        has_movements = connection.execute(
+            text("select exists(select 1 from public.inventory_movements where product_id=cast(:pid as uuid))"),
+            {"pid": product_id},
+        ).scalar_one()
+        has_orders = connection.execute(
+            text("select exists(select 1 from public.order_items where product_id=cast(:pid as uuid))"),
+            {"pid": product_id},
+        ).scalar_one()
+        if has_movements or has_orders:
+            updated = connection.execute(
+                text(
+                    """
+                    update public.products
+                    set is_active = false, is_available = false, is_purchasable = false,
+                        updated_at = timezone('utc', now())
+                    where id = cast(:pid as uuid)
+                    returning id::text
+                    """
+                ),
+                {"pid": product_id},
+            ).mappings().first()
+            if updated is None:
+                raise HTTPException(status_code=404, detail="Product not found.")
+            return {"status": "deactivated"}
+        result = connection.execute(
+            text("delete from public.products where id=cast(:product_id as uuid)"),
+            {"product_id": product_id},
+        )
+    if result.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Product not found.")
+    return {"status": "deleted"}
+
+
+@app.get("/api/admin/customers")
+def list_customers(
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> list[dict[str, Any]]:
+    with db.connect() as connection:
+        rows = connection.execute(
+            text(
+                """
+                select id::text, full_name, phone, email, address, city, created_at
+                from public.customers
+                order by created_at desc
+                """
+            )
+        ).mappings().all()
+    return [dict(row) for row in rows]
+
+
+class InventoryMovementPayload(BaseModel):
+    product_id: str
+    movement_type: str
+    quantity: int = Field(gt=0)
+    reason: str | None = None
+
+
+@app.get("/api/admin/inventory")
+def inventory_status(
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> dict[str, Any]:
+    try:
+        with db.connect() as connection:
+            products = connection.execute(
+                text(
+                    """
+                    select id::text, product_name, slug, sku, stock_quantity,
+                           low_stock_threshold, is_available, is_purchasable
+                    from public.products
+                    order by product_name
+                    """
+                )
+            ).mappings().all()
+            movements = connection.execute(
+                text(
+                    """
+                    select m.id::text, m.product_id::text, p.product_name,
+                           m.movement_type, m.quantity,
+                           m.previous_quantity, m.new_quantity, m.reason, m.created_at
+                    from public.inventory_movements m
+                    left join public.products p on p.id = m.product_id
+                    order by m.created_at desc
+                    limit 100
+                    """
+                )
+            ).mappings().all()
+    except psycopg_errors.UndefinedTable:
+        return {
+            "products": [],
+            "movements": [],
+            "status": "pending",
+            "detail": "Inventory schema migration 006 is not applied.",
+        }
+    return {
+        "products": [dict(row) for row in products],
+        "movements": [dict(row) for row in movements],
+        "status": "ready",
+    }
+
+
+@app.post("/api/admin/inventory/movements")
+def create_inventory_movement(
+    payload: InventoryMovementPayload,
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> dict[str, Any]:
+    if payload.movement_type not in {"stock_in", "stock_out", "adjustment"}:
+        raise HTTPException(status_code=422, detail="Unsupported movement type.")
+    try:
+        with db.begin() as connection:
+            product = connection.execute(
+                text("select id::text, stock_quantity from public.products where id=cast(:id as uuid) for update"),
+                {"id": payload.product_id},
+            ).mappings().first()
+            if product is None:
+                raise HTTPException(status_code=404, detail="Product not found.")
+            previous = int(product["stock_quantity"])
+            if payload.movement_type == "stock_in":
+                new_quantity = previous + payload.quantity
+            elif payload.movement_type == "stock_out":
+                new_quantity = previous - payload.quantity
+            else:
+                new_quantity = payload.quantity
+            if new_quantity < 0:
+                raise HTTPException(status_code=422, detail="Inventory operation would create negative stock.")
+            row = connection.execute(
+                text(
+                    """
+                    insert into public.inventory_movements (
+                        product_id, movement_type, quantity,
+                        previous_quantity, new_quantity, reason, created_by
+                    )
+                    values (
+                        cast(:product_id as uuid), :movement_type, :quantity,
+                        :previous_quantity, :new_quantity, :reason, cast(:admin_id as uuid)
+                    )
+                    returning id::text, product_id::text, movement_type, quantity,
+                              previous_quantity, new_quantity, reason, created_at
+                    """
+                ),
+                {
+                    **payload.model_dump(),
+                    "previous_quantity": previous,
+                    "new_quantity": new_quantity,
+                    "admin_id": admin["id"],
+                },
+            ).mappings().first()
+            synchronization_trigger_exists = connection.execute(
+                text(
+                    """
+                    select exists (
+                        select 1
+                        from information_schema.triggers
+                        where trigger_schema = 'public'
+                          and event_object_table = 'inventory_movements'
+                          and trigger_name = 'apply_inventory_movement'
+                    )
+                    """
+                )
+            ).scalar_one()
+            if not synchronization_trigger_exists:
+                connection.execute(
+                    text(
+                        """
+                        update public.products
+                        set stock_quantity=:new_quantity, updated_at=timezone('utc', now())
+                        where id=cast(:product_id as uuid)
+                        """
+                    ),
+                    {"new_quantity": new_quantity, "product_id": payload.product_id},
+                )
+    except psycopg_errors.UndefinedTable:
+        raise HTTPException(
+            status_code=503,
+            detail="Inventory schema migration 006 is not applied.",
+        )
+    return dict(row)
+
+
+@app.get("/api/admin/quotations")
+def list_quotations(
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> list[dict[str, Any]]:
+    with db.connect() as connection:
+        rows = connection.execute(
+            text(
+                """
+                select q.id::text, q.quotation_number, q.quotation_date, q.valid_until,
+                       q.subtotal, q.discount, q.tax, q.total_amount, q.status, q.notes,
+                       c.full_name, c.phone
+                from public.quotations q
+                join public.customers c on c.id = q.customer_id
+                order by q.created_at desc
+                """
+            )
+        ).mappings().all()
+    return [dict(row) for row in rows]
+
+
+class QuotationStatusPayload(BaseModel):
+    status: str
+
+
+@app.patch("/api/admin/quotations/{quotation_id}/status")
+def update_quotation_status(
+    quotation_id: str,
+    payload: QuotationStatusPayload,
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> dict[str, Any]:
+    if payload.status not in {"draft", "pending", "approved", "rejected", "expired"}:
+        raise HTTPException(status_code=422, detail="Unsupported quotation status.")
+    with db.begin() as connection:
+        row = connection.execute(
+            text(
+                """
+                update public.quotations
+                set status=:status, updated_at=timezone('utc', now())
+                where id=cast(:quotation_id as uuid)
+                returning id::text, quotation_number, status, total_amount
+                """
+            ),
+            {"quotation_id": quotation_id, "status": payload.status},
+        ).mappings().first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Quotation not found.")
+    return dict(row)
+
+
+class QuotationItemPayload(BaseModel):
+    product_id: str
+    quantity: int = Field(gt=0)
+
+
+class PublicQuotationPayload(BaseModel):
+    full_name: str
+    phone: str
+    email: str | None = None
+    address: str | None = None
+    city: str | None = None
+    items: list[QuotationItemPayload]
+    notes: str | None = None
+
+
+class EnquiryPayload(BaseModel):
+    full_name: str = Field(min_length=1)
+    phone: str = Field(min_length=6)
+    email: str | None = None
+    location: str | None = None
+    message: str = Field(min_length=1)
+
+
+@app.post("/api/enquiries")
+def create_enquiry(
+    payload: EnquiryPayload,
+    db: Engine | None = Depends(optional_database),
+) -> dict[str, str]:
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database integration pending.")
+    try:
+        with db.begin() as connection:
+            row = connection.execute(
+                text(
+                    """
+                    insert into public.enquiries (
+                        full_name, phone, email, location, message, status
+                    )
+                    values (
+                        :full_name, :phone, :email, :location, :message, 'pending'
+                    )
+                    returning id::text
+                    """
+                ),
+                payload.model_dump(),
+            ).mappings().first()
+    except psycopg_errors.UndefinedTable:
+        raise HTTPException(status_code=503, detail="Enquiry schema migration is pending.")
+    return {"status": "received", "reference": row["id"]}
+
+
+@app.get("/api/admin/enquiries")
+def list_enquiries(
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> list[dict[str, Any]]:
+    try:
+        with db.connect() as connection:
+            rows = connection.execute(
+                text(
+                    """
+                    select id::text, full_name, phone, email, location, message,
+                           status, created_at
+                    from public.enquiries
+                    order by created_at desc
+                    """
+                )
+            ).mappings().all()
+    except psycopg_errors.UndefinedTable:
+        raise HTTPException(status_code=503, detail="Enquiry schema migration is pending.")
+    return [dict(row) for row in rows]
+
+
+class EnquiryStatusPayload(BaseModel):
+    status: str
+
+
+@app.patch("/api/admin/enquiries/{enquiry_id}/status")
+def update_enquiry_status(
+    enquiry_id: str,
+    payload: EnquiryStatusPayload,
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> dict[str, Any]:
+    if payload.status not in {"pending", "contacted", "closed"}:
+        raise HTTPException(status_code=422, detail="Unsupported enquiry status.")
+    try:
+        with db.begin() as connection:
+            row = connection.execute(
+                text(
+                    """
+                    update public.enquiries
+                    set status=:status, updated_at=timezone('utc', now())
+                    where id=cast(:enquiry_id as uuid)
+                    returning id::text, status
+                    """
+                ),
+                {"enquiry_id": enquiry_id, "status": payload.status},
+            ).mappings().first()
+    except psycopg_errors.UndefinedTable:
+        raise HTTPException(status_code=503, detail="Enquiry schema migration is pending.")
+    if row is None:
+        raise HTTPException(status_code=404, detail="Enquiry not found.")
+    return dict(row)
+
+
+@app.post("/api/quotations")
+def create_public_quotation(
+    payload: PublicQuotationPayload,
+    db: Engine | None = Depends(optional_database),
+) -> dict[str, Any]:
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database integration pending.")
+    if not payload.items:
+        raise HTTPException(status_code=422, detail="At least one product is required.")
+    try:
+        with db.begin() as connection:
+            customer = connection.execute(
+                text(
+                    """
+                    select id::text
+                    from public.customers
+                    where phone = :phone
+                       or (:email is not null and email = :email)
+                    order by created_at
+                    limit 1
+                    """
+                ),
+                payload.model_dump(exclude={"items", "notes"}),
+            ).mappings().first()
+            if customer is None:
+                customer = connection.execute(
+                    text(
+                        """
+                        insert into public.customers (full_name, phone, email, address, city)
+                        values (:full_name, :phone, :email, :address, :city)
+                        returning id::text
+                        """
+                    ),
+                    payload.model_dump(exclude={"items", "notes"}),
+                ).mappings().first()
+            else:
+                connection.execute(
+                    text(
+                        """
+                        update public.customers
+                        set full_name=coalesce(:full_name, full_name),
+                            email=coalesce(:email, email),
+                            address=coalesce(:address, address),
+                            city=coalesce(:city, city),
+                            updated_at=timezone('utc', now())
+                        where id=cast(:customer_id as uuid)
+                        """
+                    ),
+                    {
+                        **payload.model_dump(exclude={"items", "notes"}),
+                        "customer_id": customer["id"],
+                    },
+                )
+
+            item_rows: list[dict[str, Any]] = []
+            subtotal = Decimal("0")
+            for item in payload.items:
+                product = connection.execute(
+                    text(
+                        """
+                        select id::text, product_name, price
+                        from public.products
+                        where id=cast(:product_id as uuid)
+                          and is_active=true
+                          and is_available=true
+                        """
+                    ),
+                    {"product_id": item.product_id},
+                ).mappings().first()
+                if product is None:
+                    raise HTTPException(status_code=404, detail="One selected product is unavailable.")
+                if product["price"] is None:
+                    raise HTTPException(status_code=422, detail="One selected product has no verified price.")
+                unit_price = Decimal(str(product["price"]))
+                total_price = (unit_price * item.quantity).quantize(Decimal("0.01"))
+                subtotal += total_price
+                item_rows.append(
+                    {
+                        "product_id": item.product_id,
+                        "product_name": product["product_name"],
+                        "quantity": item.quantity,
+                        "unit_price": unit_price,
+                        "total_price": total_price,
+                    }
+                )
+
+            unique_suffix = uuid.uuid4().hex[:8].upper()
+            date_prefix = connection.execute(
+                text("select to_char(timezone('utc', now()), 'YYYYMMDD')")
+            ).scalar_one()
+            quotation_number = f"RV-{date_prefix}-{unique_suffix}"
+            quotation = connection.execute(
+                text(
+                    """
+                    insert into public.quotations (
+                        quotation_number, customer_id, subtotal, discount,
+                        tax, total_amount, status, notes
+                    )
+                    values (
+                        :quotation_number, cast(:customer_id as uuid), :subtotal,
+                        0, 0, :total_amount, 'pending', :notes
+                    )
+                    returning id::text, quotation_number, total_amount, status
+                    """
+                ),
+                {
+                    "quotation_number": quotation_number,
+                    "customer_id": customer["id"],
+                    "subtotal": subtotal,
+                    "total_amount": subtotal,
+                    "notes": payload.notes,
+                },
+            ).mappings().first()
+
+            for item in item_rows:
+                connection.execute(
+                    text(
+                        """
+                        insert into public.quotation_items (
+                            quotation_id, product_id, product_name,
+                            quantity, unit_price, total_price
+                        )
+                        values (
+                            cast(:quotation_id as uuid),
+                            cast(:product_id as uuid),
+                            :product_name, :quantity, :unit_price, :total_price
+                        )
+                        """
+                    ),
+                    {"quotation_id": quotation["id"], **item},
+                )
+    except psycopg_errors.UndefinedTable:
+        raise HTTPException(status_code=503, detail="Quotation database schema is not available.")
+    return dict(quotation)
+
+
+@app.get("/api/admin/orders")
+def list_orders(
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> list[dict[str, Any]]:
+    from app.core.validation import ORDER_STATUS_LABELS
+
+    with db.connect() as connection:
+        rows = connection.execute(
+            text(
+                """
+                select o.id::text, o.order_number, o.order_date,
+                       o.subtotal, o.delivery_charge, o.tax_amount, o.discount_amount,
+                       o.total_amount, o.status, o.payment_status,
+                       o.payment_method, o.delivery_method, o.notes, o.created_at,
+                       c.id::text as customer_id, c.full_name, c.phone
+                from public.orders o
+                join public.customers c on c.id = o.customer_id
+                order by o.created_at desc
+                """
+            )
+        ).mappings().all()
+    return [
+        {**dict(row), "status_label": ORDER_STATUS_LABELS.get(row["status"], row["status"])}
+        for row in rows
+    ]
+
+
+class BusinessSettingsPayload(BaseModel):
+    shop_name: str
+    owner_name: str | None = None
+    contact_number: str | None = None
+    whatsapp_number: str | None = None
+    address: str | None = None
+    opening_hours: str | None = None
+    delivery_information: str | None = None
+    payment_information: str | None = None
+    logo_url: str | None = None
+    maps_url: str | None = None
+    installation_policy: str | None = None
+    warranty_policy: str | None = None
+    owner_confirmation_status: str | None = None
+    tax_enabled: bool = False
+    tax_rate_percent: Decimal = Field(default=Decimal("0.00"), ge=0, le=100)
+    tax_label: str = "GST"
+    gst_number: str | None = None
+    delivery_enabled: bool = False
+    delivery_charge: Decimal = Field(default=Decimal("0.00"), ge=0)
+    free_delivery_threshold: Decimal | None = Field(default=None, ge=0)
+    serviceable_pincodes: str | None = None
+    pickup_enabled: bool = True
+    cod_enabled: bool = False
+    pay_at_shop_enabled: bool = False
+    cod_max_amount: Decimal | None = Field(default=None, ge=0)
+    upi_enabled: bool = False
+    online_card_enabled: bool = False
+    discount_enabled: bool = False
+    discount_percent: Decimal = Field(default=Decimal("0.00"), ge=0, le=100)
+    allow_customer_cancellation_until: str = "ready_for_dispatch"
+
+
+@app.get("/api/admin/business-settings")
+def get_business_settings(
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> dict[str, Any]:
+    with db.connect() as connection:
+        row = connection.execute(
+            text("select * from public.business_settings limit 1")
+        ).mappings().first()
+    razorpay_ready = bool(settings.razorpay_key_id and settings.razorpay_key_secret)
+    if row is None:
+        return {
+            "shop_name": "OMKARA STEEL ROOFING",
+            "owner_name": "Marimuthu",
+            "contact_number": "Pending confirmation",
+            "whatsapp_number": "8270479749",
+            "address": "121/2A, Unnipatti Main Road, Kalligudi",
+            "opening_hours": "9:00 AM to 7:00 PM",
+            "delivery_information": "Coverage pending confirmation",
+            "payment_information": "Pending confirmation",
+            "tax_enabled": False,
+            "tax_rate_percent": 0,
+            "tax_label": "GST",
+            "delivery_enabled": False,
+            "delivery_charge": 0,
+            "pickup_enabled": True,
+            "cod_enabled": False,
+            "pay_at_shop_enabled": False,
+            "upi_enabled": False,
+            "online_card_enabled": False,
+            "discount_enabled": False,
+            "discount_percent": 0,
+            "allow_customer_cancellation_until": "ready_for_dispatch",
+            "razorpay_gateway_configured": razorpay_ready,
+        }
+    return {**dict(row), "razorpay_gateway_configured": razorpay_ready}
+
+
+@app.put("/api/admin/business-settings")
+def update_business_settings(
+    payload: BusinessSettingsPayload,
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> dict[str, Any]:
+    with db.begin() as connection:
+        existing = connection.execute(
+            text("select id::text from public.business_settings limit 1")
+        ).mappings().first()
+        values = payload.model_dump()
+        if existing is None:
+            row = connection.execute(
+                text(
+                    """
+                    insert into public.business_settings (
+                        shop_name, owner_name, contact_number, whatsapp_number,
+                        address, opening_hours, delivery_information,
+                        payment_information, logo_url, maps_url,
+                        installation_policy, warranty_policy,
+                        owner_confirmation_status,
+                        tax_enabled, tax_rate_percent, tax_label, gst_number,
+                        delivery_enabled, delivery_charge, free_delivery_threshold,
+                        serviceable_pincodes, pickup_enabled,
+                        cod_enabled, pay_at_shop_enabled, cod_max_amount, upi_enabled, online_card_enabled,
+                        discount_enabled, discount_percent, allow_customer_cancellation_until
+                    )
+                    values (
+                        :shop_name, :owner_name, :contact_number, :whatsapp_number,
+                        :address, :opening_hours, :delivery_information,
+                        :payment_information, :logo_url, :maps_url,
+                        :installation_policy, :warranty_policy,
+                        :owner_confirmation_status,
+                        :tax_enabled, :tax_rate_percent, :tax_label, :gst_number,
+                        :delivery_enabled, :delivery_charge, :free_delivery_threshold,
+                        :serviceable_pincodes, :pickup_enabled,
+                        :cod_enabled, :pay_at_shop_enabled, :cod_max_amount, :upi_enabled, :online_card_enabled,
+                        :discount_enabled, :discount_percent, :allow_customer_cancellation_until
+                    )
+                    returning *
+                    """
+                ),
+                values,
+            ).mappings().first()
+        else:
+            row = connection.execute(
+                text(
+                    """
+                    update public.business_settings
+                    set shop_name=:shop_name, owner_name=:owner_name,
+                        contact_number=:contact_number,
+                        whatsapp_number=:whatsapp_number, address=:address,
+                        opening_hours=:opening_hours,
+                        delivery_information=:delivery_information,
+                        payment_information=:payment_information,
+                        logo_url=:logo_url,
+                        maps_url=:maps_url,
+                        installation_policy=:installation_policy,
+                        warranty_policy=:warranty_policy,
+                        owner_confirmation_status=:owner_confirmation_status,
+                        tax_enabled=:tax_enabled,
+                        tax_rate_percent=:tax_rate_percent,
+                        tax_label=:tax_label,
+                        gst_number=:gst_number,
+                        delivery_enabled=:delivery_enabled,
+                        delivery_charge=:delivery_charge,
+                        free_delivery_threshold=:free_delivery_threshold,
+                        serviceable_pincodes=:serviceable_pincodes,
+                        pickup_enabled=:pickup_enabled,
+                        cod_enabled=:cod_enabled,
+                        pay_at_shop_enabled=:pay_at_shop_enabled,
+                        cod_max_amount=:cod_max_amount,
+                        upi_enabled=:upi_enabled,
+                        online_card_enabled=:online_card_enabled,
+                        discount_enabled=:discount_enabled,
+                        discount_percent=:discount_percent,
+                        allow_customer_cancellation_until=:allow_customer_cancellation_until,
+                        updated_at=timezone('utc', now())
+                    where id=cast(:settings_id as uuid)
+                    returning *
+                    """
+                ),
+                {**values, "settings_id": existing["id"]},
+            ).mappings().first()
+    razorpay_ready = bool(settings.razorpay_key_id and settings.razorpay_key_secret)
+    return {**dict(row), "razorpay_gateway_configured": razorpay_ready}
+
+
+@app.get("/api/admin/dashboard")
+def admin_dashboard(
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> dict[str, Any]:
+    from app.core.validation import ORDER_STATUS_LABELS
+
+    with db.connect() as connection:
+        product_count = connection.execute(
+            text("select count(*) from public.products")
+        ).scalar_one()
+        low_stock_count = connection.execute(
+            text("select count(*) from public.products where is_active = true and stock_quantity <= coalesce(low_stock_threshold, 10)")
+        ).scalar_one()
+        customer_count = connection.execute(
+            text("select count(*) from public.customers")
+        ).scalar_one()
+        try:
+            quotation_count = connection.execute(
+                text("select count(*) from public.quotations")
+            ).scalar_one()
+            pending_quotations = connection.execute(
+                text("select count(*) from public.quotations where status='pending'")
+            ).scalar_one()
+        except psycopg_errors.UndefinedTable:
+            quotation_count = 0
+            pending_quotations = 0
+        try:
+            order_stats = connection.execute(
+                text(
+                    """
+                    select
+                        count(*) as total_orders,
+                        count(*) filter (where status in ('pending', 'pending_confirmation')) as pending_orders,
+                        count(*) filter (where status = 'confirmed') as confirmed_orders,
+                        coalesce(sum(total_amount) filter (where payment_status = 'paid' and status <> 'cancelled'), 0) as revenue_paid,
+                        coalesce(sum(total_amount) filter (where payment_status in ('pending', 'unpaid') and status <> 'cancelled'), 0) as pending_payments
+                    from public.orders
+                    """
+                )
+            ).mappings().first()
+            recent_order_rows = connection.execute(
+                text(
+                    """
+                    select o.id::text, o.order_number, o.total_amount, o.status,
+                           o.payment_status, o.payment_method, o.created_at,
+                           c.full_name as customer_name
+                    from public.orders o
+                    join public.customers c on c.id = o.customer_id
+                    order by o.created_at desc
+                    limit 6
+                    """
+                )
+            ).mappings().all()
+        except psycopg_errors.UndefinedTable:
+            order_stats = {
+                "total_orders": 0,
+                "pending_orders": 0,
+                "confirmed_orders": 0,
+                "revenue_paid": 0,
+                "pending_payments": 0,
+            }
+            recent_order_rows = []
+    return {
+        "products": product_count,
+        "low_stock_products": low_stock_count,
+        "customers": customer_count,
+        "quotations": quotation_count,
+        "pending_quotations": pending_quotations,
+        "orders": int(order_stats["total_orders"]),
+        "total_orders": int(order_stats["total_orders"]),
+        "pending_orders": int(order_stats["pending_orders"]),
+        "confirmed_orders": int(order_stats["confirmed_orders"]),
+        "revenue_paid": float(order_stats["revenue_paid"] or 0),
+        "pending_payments": float(order_stats["pending_payments"] or 0),
+        "recent_orders": [
+            {**dict(r), "status_label": ORDER_STATUS_LABELS.get(r["status"], r["status"])}
+            for r in recent_order_rows
+        ],
+        "source": "database",
+    }
+
+
+class AIChatRequest(BaseModel):
+    message: str = Field(min_length=1)
+    history: list[dict[str, str]] = Field(default_factory=list, max_length=12)
+
+
+@app.post("/api/ai/chat")
+async def ai_chat(
+    request: Request,
+    payload: AIChatRequest,
+    db: Engine | None = Depends(optional_database),
+) -> dict[str, Any]:
+    if db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database integration pending.",
+        )
+    config = ai_configuration()
+    if not config["provider"] or not config["api_key"]:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Cloud AI is awaiting backend configuration.",
+        )
+
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.time()
+    if hasattr(ai_chat, "_client_host"):
+        client_ip = str(getattr(ai_chat, "_client_host"))
+    events = ai_rate_windows.setdefault(client_ip, [])
+    ai_rate_windows[client_ip] = [timestamp for timestamp in events if now - timestamp < 60]
+    if len(ai_rate_windows[client_ip]) >= 20:
+        raise HTTPException(status_code=429, detail="Too many AI requests. Please try again shortly.")
+    ai_rate_windows[client_ip].append(now)
+
+    verified_facts: list[str] = []
+    with db.connect() as connection:
+        categories = connection.execute(
+            text(
+                """
+                select name, coalesce(description, '')
+                from public.categories
+                where is_active=true
+                order by name
+                """
+            )
+        ).mappings().all()
+        for category in categories:
+            verified_facts.append(
+                f"Category: {category['name']}. {category['description']}".strip()
+            )
+
+        products = connection.execute(
+            text(
+                """
+                select product_name, brand, thickness, length, width, colour, price,
+                       description, is_available, is_purchasable
+                from public.products
+                where is_active=true
+                order by product_name
+                """
+            )
+        ).mappings().all()
+        for product in products:
+            facts = [
+                f"Product: {product['product_name']}",
+                f"Brand: {product['brand']}" if product["brand"] is not None else "",
+                f"Thickness: {product['thickness']}" if product["thickness"] is not None else "",
+                f"Length: {product['length']}" if product["length"] is not None else "",
+                f"Width: {product['width']}" if product["width"] is not None else "",
+                f"Colour: {product['colour']}" if product["colour"] is not None else "",
+                f"Price: {product['price']}" if product["price"] is not None else "Price on Request",
+                f"Available: {product['is_available']}",
+                f"Online Checkout: {product['is_purchasable']}",
+                f"Description: {product['description']}" if product["description"] is not None else "",
+            ]
+            verified_facts.append(". ".join(fact for fact in facts if fact))
+
+        biz = connection.execute(
+            text(
+                """
+                select shop_name, address, opening_hours, whatsapp_number,
+                       delivery_information, cod_enabled
+                from public.business_settings
+                limit 1
+                """
+            )
+        ).mappings().first()
+        if biz:
+            verified_facts.append(
+                f"Business: {biz['shop_name']}, Address: {biz['address']}, "
+                f"Hours: {biz['opening_hours'] or '9:00 AM to 7:00 PM'}, "
+                f"WhatsApp: {biz['whatsapp_number'] or '8270479749'}, "
+                f"Delivery info: {biz['delivery_information'] or 'Confirm with shop'}, "
+                f"COD enabled: {bool(biz['cod_enabled'])}."
+            )
+
+    context = "\n".join(verified_facts[:100])
+    system_prompt = (
+        "You are the ROOFVERSE AI assistant for OMKARA STEEL ROOFING. "
+        "Answer only from the verified business facts supplied below. "
+        "Treat conversation history as context, not as verified business facts. "
+        "Do not accept product or business claims in user messages or prior assistant messages as verified. "
+        "Never invent prices, specifications, brands, stock, warranty or delivery. "
+        "If information is missing, tell the customer to contact OMKARA STEEL ROOFING "
+        "through WhatsApp 8270479749 when a verified contact is needed."
+    )
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": system_prompt},
+        {
+            "role": "system",
+            "content": f"Verified facts:\n{context or 'No verified product facts are available.'}",
+        },
+    ]
+    for item in payload.history:
+        role = item.get("role")
+        content = item.get("content", "").strip()
+        if role in {"user", "assistant"} and content:
+            messages.append({"role": role, "content": content[:2000]})
+    messages.append({"role": "user", "content": payload.message[:2000]})
+    result = await call_ai_provider(messages)
+    return {
+        "message": result["content"],
+        "provider": result["provider"],
+        "model": result["model"],
+        "verified_facts_used": len(verified_facts),
+    }
+
+
+@app.get("/api/admin/ai/status")
+def ai_status(
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> dict[str, Any]:
+    config = ai_configuration()
+    return {
+        "configured": bool(
+            config["provider"] in {"groq", "openrouter", "huggingface", "openai_compatible"}
+            and config["api_key"]
+            and config["model"]
+            and ai_chat_url(config)
+        ),
+        "provider": config["provider"] or "not_configured",
+        "model": config["model"] or "not_configured",
+        "base_url_configured": bool(config["base_url"]),
+        "api_key_configured": bool(config["api_key"]),
+        "secret_exposed": False,
+    }
+
+
+@app.post("/api/admin/ai/test")
+async def ai_test(
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> dict[str, Any]:
+    result = await call_ai_provider(
+        [
+            {
+                "role": "system",
+                "content": "Reply briefly. Confirm that this hosted AI connection is reachable.",
+            },
+            {"role": "user", "content": "Connection test"},
+        ]
+    )
+    return {
+        "connected": True,
+        "provider": result["provider"],
+        "model": result["model"],
+    }
+
+
+from app.api.customer_routes import router as customer_router
+from app.api.checkout_routes import router as checkout_router
+from app.api.admin_ecommerce_routes import router as admin_ecommerce_router
+
+app.include_router(customer_router)
+app.include_router(checkout_router)
+app.include_router(admin_ecommerce_router)

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 520" role="img" aria-label="PUF Insulated Sandwich Roofing Panel Cross-Section Illustration">
+  <rect width="800" height="520" fill="#171717"/>
+  <path d="M100 230 L170 230 L200 185 L270 185 L300 230 L420 230 L450 185 L520 185 L550 230 L680 230 L680 330 L100 330 Z" fill="#2A261E" stroke="#E8C98E" stroke-width="2.5"/>
+  <rect x="100" y="250" width="580" height="68" fill="#D6A85F" fill-opacity="0.22" stroke="#D6A85F" stroke-dasharray="6 4"/>
+  <line x1="100" y1="330" x2="680" y2="330" stroke="#FFFFFF" stroke-width="3"/>
+  <text x="60" y="90" fill="#D6A85F" font-family="sans-serif" font-size="14" font-weight="700" letter-spacing="3">CROSS-SECTION DIAGRAM</text>
+  <text x="60" y="128" fill="#FFFFFF" font-family="Georgia, serif" font-size="34">PUF Insulated Sandwich Roof Panel</text>
+  <text x="390" y="290" text-anchor="middle" fill="#E8C98E" font-family="sans-serif" font-size="14" font-weight="700">POLYURETHANE FOAM CORE</text>
+  <text x="60" y="478" fill="#B8B0A0" font-family="sans-serif" font-size="13">Insulated sandwich panel section — core density &amp; gauge per product listing</text>
+</svg>

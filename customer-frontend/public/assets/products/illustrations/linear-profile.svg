@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 520" role="img" aria-label="Linear Profile Sheet Technical Illustration">
+  <rect width="800" height="520" fill="#171717"/>
+  <g stroke="#E8C98E" stroke-width="2.5" fill="none">
+    <path d="M80 320 H180 V240 H210 V320 H310 V240 H340 V320 H440 V240 H470 V320 H570 V240 H600 V320 H710"/>
+    <path d="M120 270 H220 V190 H250 V270 H350 V190 H380 V270 H480 V190 H510 V270 H610 V190 H640 V270 H750" stroke="#D6A85F" stroke-opacity="0.6"/>
+  </g>
+  <text x="60" y="90" fill="#D6A85F" font-family="sans-serif" font-size="14" font-weight="700" letter-spacing="3">TECHNICAL PROFILE DIAGRAM</text>
+  <text x="60" y="128" fill="#FFFFFF" font-family="Georgia, serif" font-size="34">Linear Standing-Seam Profile Sheet</text>
+  <text x="60" y="478" fill="#B8B0A0" font-family="sans-serif" font-size="13">Architectural linear rib illustration — actual stock photos uploaded by owner</text>
+</svg>

@@ -1,0 +1,41 @@
+create table if not exists public.categories (
+    id uuid primary key default gen_random_uuid(),
+    name text not null,
+    slug text not null,
+    description text,
+    image_url text,
+    is_active boolean not null default true,
+    created_at timestamptz not null default timezone('utc', now()),
+    updated_at timestamptz not null default timezone('utc', now()),
+    constraint categories_slug_unique unique (slug),
+    constraint categories_name_not_blank check (btrim(name) <> ''),
+    constraint categories_slug_not_blank check (btrim(slug) <> '')
+);
+
+create table if not exists public.products (
+    id uuid primary key default gen_random_uuid(),
+    category_id uuid references public.categories(id) on delete restrict,
+    product_name text not null,
+    slug text not null,
+    brand text,
+    thickness numeric,
+    length numeric,
+    width numeric,
+    colour text,
+    price numeric,
+    description text,
+    image_url text,
+    stock_quantity integer not null default 0,
+    is_available boolean not null default false,
+    is_active boolean not null default true,
+    created_at timestamptz not null default timezone('utc', now()),
+    updated_at timestamptz not null default timezone('utc', now()),
+    constraint products_slug_unique unique (slug),
+    constraint products_name_not_blank check (btrim(product_name) <> ''),
+    constraint products_slug_not_blank check (btrim(slug) <> ''),
+    constraint products_stock_nonnegative check (stock_quantity >= 0),
+    constraint products_price_nonnegative check (price is null or price >= 0),
+    constraint products_thickness_nonnegative check (thickness is null or thickness >= 0),
+    constraint products_length_nonnegative check (length is null or length >= 0),
+    constraint products_width_nonnegative check (width is null or width >= 0)
+);

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 520" role="img" aria-label="Tata Profile Trapezoidal Roofing Sheet Technical Illustration">
+  <rect width="800" height="520" fill="#171717"/>
+  <path d="M0 440 H800" stroke="#D6A85F" stroke-opacity="0.25" stroke-width="1"/>
+  <g stroke="#E8C98E" stroke-width="3" fill="none">
+    <path d="M80 310 L130 310 L165 220 L235 220 L270 310 L340 310 L375 220 L445 220 L480 310 L550 310 L585 220 L655 220 L690 310 L730 310"/>
+    <path d="M120 265 L170 265 L205 175 L275 175 L310 265 L380 265 L415 175 L485 175 L520 265 L590 265 L625 175 L695 175 L730 265 L760 265" stroke="#D6A85F" stroke-opacity="0.55"/>
+    <path d="M80 310 L120 265 M165 220 L205 175 M235 220 L275 175 M340 310 L380 265 M375 220 L415 175 M445 220 L485 175 M550 310 L590 265 M585 220 L625 175 M655 220 L695 175 M730 310 L760 265" stroke="#D6A85F" stroke-width="1.5" stroke-opacity="0.5"/>
+  </g>
+  <text x="60" y="90" fill="#D6A85F" font-family="sans-serif" font-size="14" font-weight="700" letter-spacing="3">TECHNICAL PROFILE DIAGRAM</text>
+  <text x="60" y="128" fill="#FFFFFF" font-family="Georgia, serif" font-size="34">Trapezoidal Steel Sheet Profile</text>
+  <text x="60" y="478" fill="#B8B0A0" font-family="sans-serif" font-size="13">Illustrative profile geometry — brand &amp; gauge confirmed in product specs</text>
+</svg>
