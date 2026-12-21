@@ -125,9 +125,11 @@ def ai_configuration() -> dict[str, str]:
     }
 
 
-def ai_chat_url(config: dict[str, str]) -> str:
+def ai_provider_url(config: dict[str, str]) -> str:
     provider = config["provider"]
     base_url = config["base_url"].rstrip("/")
+    if provider == "gemini":
+        return "https://generativelanguage.googleapis.com/v1beta/interactions"
     if provider == "groq":
         return "https://api.groq.com/openai/v1/chat/completions"
     if provider == "openrouter":
@@ -144,7 +146,7 @@ async def call_ai_provider(
     provider = config["provider"]
     api_key = config["api_key"]
     model = config["model"]
-    if provider not in {"groq", "openrouter", "huggingface", "openai_compatible"}:
+    if provider not in {"gemini", "groq", "openrouter", "huggingface", "openai_compatible"}:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="A supported cloud AI provider is not configured.",
@@ -159,30 +161,69 @@ async def call_ai_provider(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="AI model is not configured for the selected provider.",
         )
-    url = ai_chat_url(config)
+    url = ai_provider_url(config)
     if not url:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="AI provider base URL is not configured.",
         )
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    if provider == "openrouter":
-        headers["HTTP-Referer"] = "https://roofverse.com"
-        headers["X-Title"] = "ROOFVERSE AI"
+    if provider == "gemini":
+        headers = {
+            "x-goog-api-key": api_key,
+            "Content-Type": "application/json",
+            "Api-Revision": "2026-05-20",
+        }
+        system_instruction = "\n\n".join(
+            message["content"]
+            for message in messages
+            if message.get("role") == "system" and message.get("content")
+        )
+        conversation = "\n".join(
+            f'{message["role"].capitalize()}: {message["content"]}'
+            for message in messages
+            if message.get("role") in {"user", "assistant"} and message.get("content")
+        )
+        request_body: dict[str, Any] = {"model": model, "input": conversation}
+        if system_instruction:
+            request_body["system_instruction"] = system_instruction
+    else:
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        if provider == "openrouter":
+            headers["HTTP-Referer"] = "https://roofverse.com"
+            headers["X-Title"] = "ROOFVERSE AI"
+        request_body = {
+            "model": model,
+            "messages": messages,
+            "temperature": 0.2,
+        }
     try:
         async with httpx.AsyncClient(timeout=30) as client:
             response = await client.post(
                 url,
                 headers=headers,
-                json={"model": model, "messages": messages, "temperature": 0.2},
+                json=request_body,
             )
     except httpx.TimeoutException:
         raise HTTPException(status_code=504, detail="AI provider request timed out.")
     except httpx.RequestError:
         raise HTTPException(status_code=502, detail="AI provider is temporarily unavailable.")
+    if provider == "gemini" and response.status_code >= 400:
+        try:
+            error_data = response.json()
+        except ValueError:
+            error_data = {}
+        error = error_data.get("error", {}) if isinstance(error_data, dict) else {}
+        error_message = error.get("message", "") if isinstance(error, dict) else ""
+        if not isinstance(error_message, str):
+            error_message = ""
+        error_message = error_message.replace(api_key, "[redacted]")[:500]
+        detail = f"Gemini API request failed ({response.status_code})"
+        if error_message:
+            detail += f": {error_message}"
+        raise HTTPException(status_code=502, detail=detail)
     if response.status_code == 401:
         raise HTTPException(status_code=502, detail="AI provider rejected the configured API key.")
     if response.status_code == 404:
@@ -194,8 +235,30 @@ async def call_ai_provider(
     except ValueError:
         raise HTTPException(status_code=502, detail="AI provider returned an invalid response.")
     try:
-        content = data["choices"][0]["message"]["content"]
-    except (KeyError, IndexError, TypeError):
+        if provider == "gemini":
+            content = data.get("output_text")
+            if not isinstance(content, str):
+                output = data.get("output", [])
+                text_parts = []
+                if isinstance(output, list):
+                    for item in output:
+                        if not isinstance(item, dict):
+                            continue
+                        if isinstance(item.get("text"), str):
+                            text_parts.append(item["text"])
+                        parts = item.get("content", [])
+                        if isinstance(parts, list):
+                            text_parts.extend(
+                                part["text"]
+                                for part in parts
+                                if isinstance(part, dict)
+                                and part.get("type") == "text"
+                                and isinstance(part.get("text"), str)
+                            )
+                content = "".join(text_parts)
+        else:
+            content = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError, AttributeError):
         raise HTTPException(status_code=502, detail="AI provider returned an invalid response.")
     if not isinstance(content, str) or not content.strip():
         raise HTTPException(status_code=502, detail="AI provider returned an empty response.")
@@ -2175,10 +2238,10 @@ def ai_status(
     config = ai_configuration()
     return {
         "configured": bool(
-            config["provider"] in {"groq", "openrouter", "huggingface", "openai_compatible"}
+            config["provider"] in {"gemini", "groq", "openrouter", "huggingface", "openai_compatible"}
             and config["api_key"]
             and config["model"]
-            and ai_chat_url(config)
+            and ai_provider_url(config)
         ),
         "provider": config["provider"] or "not_configured",
         "model": config["model"] or "not_configured",

@@ -22,6 +22,8 @@ class FakeAuthClient:
         self.response = response
         self.post_count = 0
         self.last_payload: dict[str, object] | None = None
+        self.last_url: str | None = None
+        self.last_headers: dict[str, str] | None = None
 
     async def __aenter__(self) -> "FakeAuthClient":
         return self
@@ -31,6 +33,8 @@ class FakeAuthClient:
 
     async def post(self, *args, **kwargs) -> FakeProviderResponse:
         self.post_count += 1
+        self.last_url = args[0]
+        self.last_headers = kwargs.get("headers")
         self.last_payload = kwargs.get("json")
         return self.response
 
@@ -174,6 +178,64 @@ class RoofverseApiTests(unittest.TestCase):
             with self.assertRaises(HTTPException) as raised:
                 asyncio.run(call_ai_provider([{"role": "user", "content": "test"}]))
         self.assertEqual(raised.exception.status_code, 504)
+
+    def test_gemini_uses_interactions_api_and_extracts_output_text(self) -> None:
+        client = FakeAuthClient(
+            FakeProviderResponse(200, {"output_text": "Gemini is reachable."})
+        )
+        config = {
+            "provider": "gemini",
+            "api_key": "test-key",
+            "model": "gemini-helium",
+            "base_url": "",
+        }
+        with (
+            patch("app.main.ai_configuration", return_value=config),
+            patch("app.main.httpx.AsyncClient", return_value=client),
+        ):
+            result = asyncio.run(
+                call_ai_provider(
+                    [
+                        {"role": "system", "content": "Answer briefly."},
+                        {"role": "user", "content": "Connection test"},
+                    ]
+                )
+            )
+        self.assertEqual(client.last_url, "https://generativelanguage.googleapis.com/v1beta/interactions")
+        self.assertEqual(client.last_headers["x-goog-api-key"], "test-key")
+        self.assertEqual(client.last_headers["Api-Revision"], "2026-05-20")
+        self.assertEqual(
+            client.last_payload,
+            {
+                "model": "gemini-helium",
+                "input": "User: Connection test",
+                "system_instruction": "Answer briefly.",
+            },
+        )
+        self.assertEqual(result["content"], "Gemini is reachable.")
+
+    def test_gemini_api_error_reports_provider_message_without_key(self) -> None:
+        client = FakeAuthClient(
+            FakeProviderResponse(
+                404,
+                {"error": {"message": "Model gemini-helium was not found."}},
+            )
+        )
+        config = {
+            "provider": "gemini",
+            "api_key": "test-key",
+            "model": "gemini-helium",
+            "base_url": "",
+        }
+        with (
+            patch("app.main.ai_configuration", return_value=config),
+            patch("app.main.httpx.AsyncClient", return_value=client),
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                asyncio.run(call_ai_provider([{"role": "user", "content": "test"}]))
+        self.assertIn("404", raised.exception.detail)
+        self.assertIn("Model gemini-helium was not found.", raised.exception.detail)
+        self.assertNotIn("test-key", raised.exception.detail)
 
     def test_login_rejects_invalid_supabase_credentials(self) -> None:
         with (
