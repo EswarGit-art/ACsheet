@@ -744,6 +744,19 @@ export async function sendAIMessage(message: string, history: Array<{ role: stri
   }
 }
 
+export async function sendAIProductExplanation(productId: string): Promise<{ message: string }> {
+  const response = await fetch(`${API_BASE_URL}/api/ai/product-explanation`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ product_id: productId }),
+  })
+  if (!response.ok) {
+    const body = await response.json().catch(() => null)
+    throw new Error(body?.detail ?? `Product assistant request failed with status ${response.status}`)
+  }
+  return response.json()
+}
+
 export async function createQuotation(payload: unknown): Promise<{ quotation_number: string; total_amount: number }> {
   const response = await fetch(`${API_BASE_URL}/api/quotations`, {
     method: 'POST',
@@ -757,7 +770,12 @@ export async function createQuotation(payload: unknown): Promise<{ quotation_num
   return response.json()
 }
 
-export async function createEnquiry(payload: unknown): Promise<{ status: string; reference: string }> {
+export async function createEnquiry(payload: unknown): Promise<{
+  status: string
+  reference: string
+  email_sent: boolean
+  email_status: string
+}> {
   const response = await fetch(`${API_BASE_URL}/api/enquiries`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

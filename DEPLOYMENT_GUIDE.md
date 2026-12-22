@@ -20,8 +20,10 @@ Required backend environment variables (Render Secret Store):
 - `DATABASE_URL`
 - `SUPABASE_URL`
 - `SUPABASE_ANON_KEY`
-- `SUPABASE_SERVICE_ROLE_KEY` (backend-only!)
+- `SUPABASE_SERVICE_ROLE_KEY` (backend-only; accepts the legacy `service_role` JWT or a newer `sb_secret_...` key)
 - `BOOTSTRAP_SECRET` (backend-only!)
+
+The backend sends legacy JWT keys as both `apikey` and `Authorization: Bearer` headers. New `sb_secret_...` keys are sent only as `apikey`, because they are not JWTs. Keep the environment variable name `SUPABASE_SERVICE_ROLE_KEY`; the backend does not currently read `SUPABASE_SECRET_KEY`.
 
 Optional / Feature environment variables:
 - `SUPABASE_STORAGE_BUCKET=product-images`

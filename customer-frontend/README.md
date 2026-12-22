@@ -1,5 +1,14 @@
 # React + TypeScript + Vite
 
+## Local product photography
+
+Add customer-owned product photos to `src/assets/products/` using the matching
+category slug as the filename, for example `colour-coated-roofing-sheets.jpg`.
+The catalogue discovers supported image files at build time. Published product
+photos from the admin catalogue take priority; a local category photo is used
+when no admin photo is set, and cards show a designed fallback when neither is
+available. Images keep their original proportions.
+
 This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
 
 Currently, two official plugins are available:

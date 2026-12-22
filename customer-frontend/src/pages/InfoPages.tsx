@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
-import { NavLink } from 'react-router-dom'
+import { NavLink, useSearchParams } from 'react-router-dom'
 import { PageFrame, PageHeading } from '../components/Layout'
 import { useStore } from '../context/storeContextDef'
 import { CATEGORY_REFERENCES } from '../data/catalogReferences'
@@ -27,7 +27,7 @@ export function AboutPage() {
         text="OMKARA STEEL ROOFING serves customers from Unnipatti, Kalligudi with roofing sheets, profiles and related materials for a range of building projects."
       />
       <div className="about-layout">
-        <article><p className="eyebrow">Business</p><h2>{business?.shop_name || 'OMKARA STEEL ROOFING'}</h2><p>Owner: {business?.owner_name || 'P. Muthumari'}</p></article>
+        <article><p className="eyebrow">Business</p><h2>{business?.shop_name || 'OMKARA STEEL ROOFING'}</h2><p>Owner: {business?.owner_name || 'M. Muthumari'}</p></article>
         <article><p className="eyebrow">Visit our shop</p><h2>Kalligudi</h2><address>{business?.address || '121/2A, Unnipatti Main Road, Kalligudi.'}</address><p className="pending-note">Hours: {business?.opening_hours || '9:00 AM – 7:00 PM'}</p></article>
         <article><p className="eyebrow">Product information</p><h2>Choose with confidence</h2><p>Ask us to confirm product specifications, current availability and pricing for your requirements before ordering.</p></article>
       </div>
@@ -42,8 +42,10 @@ export function AboutPage() {
 
 export function ContactPage() {
   const { business } = useStore()
+  const [searchParams] = useSearchParams()
   const [loading, setLoading] = useState(false)
   const [status, setStatus] = useState('')
+  const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
   const [phoneError, setPhoneError] = useState('')
 
@@ -52,10 +54,17 @@ export function ContactPage() {
   const phoneDisplay = formatIndianPhone(callNumber)
   const whatsappDisplay = formatIndianPhone(whatsappNumber)
   const mapsUrl = business?.maps_url?.trim() || 'https://www.google.com/maps/search/?api=1&query=Unnipatti'
+  const selectedProduct = searchParams.get('product')?.trim() || ''
+  const requestedCategory = searchParams.get('category')?.trim() || ''
+  const initialCategory = CATEGORY_REFERENCES.find((category) =>
+    category.name.toLowerCase() === requestedCategory.toLowerCase()
+    || category.slug === requestedCategory,
+  )?.name || (selectedProduct ? 'Not sure yet' : '')
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     setStatus('')
+    setNotice('')
     setError('')
     setPhoneError('')
     const formElement = event.currentTarget
@@ -76,13 +85,17 @@ export function ContactPage() {
         phone,
         email: String(form.get('email') || '') || null,
         location: String(form.get('location')),
-        message: [
-          `Product category: ${productCategory}`,
-          quantity ? `Required quantity: ${quantity}` : '',
-          `Message: ${message}`,
-        ].filter(Boolean).join('\n'),
+        product_name: selectedProduct || productCategory,
+        quantity: quantity || null,
+        message,
       })
-      setStatus(`Enquiry received. Reference ${result.reference}`)
+      if (result.status === 'duplicate') {
+        setNotice(`This enquiry was already recorded. Reference ${result.reference}. ${result.email_status}`)
+      } else if (result.email_sent) {
+        setStatus(`Enquiry received and business notification sent. Reference ${result.reference}`)
+      } else {
+        setNotice(`Your enquiry was recorded as ${result.reference}, but its email notification was not delivered. ${result.email_status}`)
+      }
       formElement.reset()
     } catch (issue) {
       setError(issue instanceof Error ? issue.message : 'Enquiry could not be submitted.')
@@ -146,15 +159,16 @@ export function ContactPage() {
             <label>Mobile number<input name="phone" type="tel" autoComplete="tel" inputMode="tel" placeholder="10-digit mobile number" aria-describedby={phoneError ? 'contact-phone-error' : undefined} required /></label>
             {phoneError ? <p className="contact-form-error" id="contact-phone-error" role="alert">{phoneError}</p> : null}
             <label>Email address <span>(optional)</span><input name="email" type="email" autoComplete="email" maxLength={254} /></label>
-            <label>Product category<select name="product_category" defaultValue="" required>
+            <label>Product category<select name="product_category" defaultValue={initialCategory} required>
               <option value="" disabled>Select a category</option>
               {CATEGORY_REFERENCES.map((category) => <option value={category.name} key={category.slug}>{category.name}</option>)}
               <option value="Not sure yet">Not sure yet</option>
             </select></label>
             <label>Required quantity <span>(optional)</span><input name="quantity" type="number" min="1" step="1" inputMode="numeric" placeholder="e.g. 25 sheets" /></label>
             <label>Location<input name="location" autoComplete="address-level2" required maxLength={160} /></label>
-            <label className="wide">Message<textarea name="message" rows={4} required minLength={5} maxLength={2000} /></label>
+            <label className="wide">Message<textarea name="message" rows={4} required minLength={5} maxLength={2000} defaultValue={selectedProduct ? `Hello OMKARA STEEL ROOFING, I am interested in ${selectedProduct}. Please share the available specifications and quotation.` : ''} /></label>
             {error ? <p className="contact-form-error" role="alert">{error}</p> : null}
+            {notice ? <p className="contact-form-warning" role="status">{notice}</p> : null}
             {status ? <p className="contact-form-success" role="status">{status}</p> : null}
             <button className="primary-action" type="submit" disabled={loading}>{loading ? 'Sending enquiry…' : 'Submit enquiry'}</button>
             <p className="contact-form-footnote">Your enquiry is sent securely to our existing customer enquiry service.</p>

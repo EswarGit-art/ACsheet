@@ -186,12 +186,14 @@ class EcommerceBackendTests(unittest.TestCase):
             self.assertEqual(resp.status_code, 401, f"{method} {path} should require admin auth")
 
     def test_checkout_config_and_public_business_info_safe_defaults(self) -> None:
-        pub = self.client.get("/api/business/public")
+        with patch("app.api.checkout_routes.get_engine", return_value=None):
+            pub = self.client.get("/api/business/public")
         self.assertEqual(pub.status_code, 200)
         self.assertEqual(pub.json()["shop_name"], "OMKARA STEEL ROOFING")
         self.assertFalse(pub.json()["razorpay_configured"])
 
-        cfg = self.client.get("/api/checkout/config")
+        with patch("app.api.checkout_routes.get_engine", return_value=None):
+            cfg = self.client.get("/api/checkout/config")
         self.assertEqual(cfg.status_code, 200)
         self.assertFalse(cfg.json()["razorpay_configured"])
 

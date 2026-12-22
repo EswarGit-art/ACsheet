@@ -1,16 +1,19 @@
 import { useEffect, useState } from 'react'
 import { NavLink } from 'react-router-dom'
 import { Footer, Header } from '../components/Layout'
+import { ProductFlipCard } from '../components/ProductFlipCard'
+import { ProductPhoto } from '../components/ProductPhoto'
 import { CATEGORY_REFERENCES, OFFICIAL_BRANDS } from '../data/catalogReferences'
+import { getLocalProductImage } from '../data/productImages'
 import { useStore } from '../context/storeContextDef'
-import { getBrands, getPaginatedProducts, resolveAssetUrl, type Brand, type Product } from '../services/api'
+import { getBrands, getPaginatedProducts, type Brand, type Product } from '../services/api'
 
 export function HomePage() {
   const [products, setProducts] = useState<Product[]>([])
   const [brands, setBrands] = useState<Brand[]>([])
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
-  const { addToCart, business, showToast } = useStore()
+  const { business } = useStore()
 
   useEffect(() => {
     let active = true
@@ -56,8 +59,7 @@ export function HomePage() {
             {CATEGORY_REFERENCES.map((category, index) => (
               <NavLink key={category.slug} to={`/products?category=${encodeURIComponent(category.slug)}`} className="category-tile">
                 <div className="category-tile-media">
-                  <img src={category.image} alt={category.imageAlt} loading="lazy" />
-                  <span className="photo-disclaimer">{category.note}</span>
+                  <ProductPhoto src={getLocalProductImage(category.slug)} alt={category.name} label={category.name} />
                 </div>
                 <div className="category-tile-body">
                   <span>{String(index + 1).padStart(2, '0')}</span>
@@ -85,52 +87,8 @@ export function HomePage() {
               <NavLink className="primary-action" to="/quote">Request a Project Quote</NavLink>
             </div>
           ) : (
-            <div className="product-grid home-product-grid">
-              {products.map((product) => {
-                const canBuy = Boolean(product.is_purchasable && product.price != null && (product.stock_quantity ?? 0) > 0)
-                return (
-                  <article key={product.id} className="product-card">
-                    <NavLink to={`/products/${product.id}`} className="product-card-visual">
-                      {product.image_url ? (
-                        <img src={resolveAssetUrl(product.image_url)} alt={product.product_name} loading="lazy" />
-                      ) : (
-                        <div className="product-image-placeholder"><span>OMKARA Catalogue</span><strong>Photo pending</strong></div>
-                      )}
-                    </NavLink>
-                    <div className="product-card-copy">
-                      <p>{product.category_name || 'Roofing Material'}{product.brand ? ` · ${product.brand}` : ''}</p>
-                      <h3><NavLink to={`/products/${product.id}`}>{product.product_name}</NavLink></h3>
-                      <div className="product-card-meta">
-                        {product.price != null ? (
-                          <strong>₹{Number(product.price).toLocaleString('en-IN')}</strong>
-                        ) : (
-                          <span>Price on Request</span>
-                        )}
-                        <span className={`stock-pill ${(product.stock_quantity ?? 0) > 0 ? 'in-stock' : 'out-stock'}`}>
-                          {(product.stock_quantity ?? 0) > 0 ? 'In Stock' : 'Check Availability'}
-                        </span>
-                      </div>
-                      <div className="product-card-actions">
-                        {canBuy ? (
-                          <button
-                            type="button"
-                            className="primary-action small-btn"
-                            onClick={() => {
-                              addToCart(product, 1).catch((err) => showToast(err instanceof Error ? err.message : 'Could not add item'))
-                            }}
-                          >
-                            Add to Cart
-                          </button>
-                        ) : (
-                          <NavLink className="secondary-action dark-outline small-btn" to={`/products/${product.id}`}>
-                            View & Enquire
-                          </NavLink>
-                        )}
-                      </div>
-                    </div>
-                  </article>
-                )
-              })}
+            <div className="product-flip-grid">
+              {products.map((product) => <ProductFlipCard key={product.id} product={product} />)}
             </div>
           )}
           <NavLink className="section-link" to="/products">Browse full product catalogue <span>↗</span></NavLink>

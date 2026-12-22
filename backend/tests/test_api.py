@@ -1,11 +1,25 @@
 import asyncio
 import unittest
-from unittest.mock import patch
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 from fastapi import HTTPException
 
-from app.main import app, ai_configuration, call_ai_provider, get_admin_profile, sqlalchemy_database_url
+from app.main import (
+    app,
+    ai_configuration,
+    call_ai_provider,
+    configured_cors_origins,
+    bootstrap_owner,
+    get_admin_profile,
+    OwnerBootstrapRequest,
+    _supabase_admin_headers,
+    _supabase_service_key_format,
+    sqlalchemy_database_url,
+)
+from app.services.notifications import ENQUIRY_NOTIFICATION_RECIPIENT, send_customer_enquiry_email
 
 
 class FakeProviderResponse:
@@ -50,6 +64,35 @@ class FakeTimeoutClient:
         import httpx
 
         raise httpx.TimeoutException("test timeout")
+
+
+class FakeBootstrapResult:
+    def scalar_one(self) -> bool:
+        return False
+
+
+class FakeBootstrapConnection:
+    def __init__(self) -> None:
+        self.admin_profile_inserts = 0
+
+    def __enter__(self) -> "FakeBootstrapConnection":
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        return None
+
+    def execute(self, statement, params=None) -> FakeBootstrapResult:
+        if "insert into public.admin_profiles" in str(statement).lower():
+            self.admin_profile_inserts += 1
+        return FakeBootstrapResult()
+
+
+class FakeBootstrapEngine:
+    def __init__(self) -> None:
+        self.connection = FakeBootstrapConnection()
+
+    def begin(self) -> FakeBootstrapConnection:
+        return self.connection
 
 
 class FakeProfileResult:
@@ -141,8 +184,15 @@ class RoofverseApiTests(unittest.TestCase):
                 return None
 
             def execute(self, statement, params):
-                captured.update(params)
-                return FakeProfileResult([{"id": "enquiry-reference"}])
+                query = str(statement).lower()
+                if "insert into public.enquiries" in query:
+                    captured.update(params)
+                    return FakeProfileResult(
+                        [{"id": "enquiry-reference", "created_at": datetime.now(timezone.utc)}]
+                    )
+                if "from public.enquiries" in query:
+                    return FakeProfileResult([])
+                return FakeProfileResult([])
 
         class EnquiryEngine:
             def begin(self) -> EnquiryConnection:
@@ -153,21 +203,209 @@ class RoofverseApiTests(unittest.TestCase):
             "phone": "9876543210",
             "email": "customer@example.com",
             "location": "Kalligudi",
-            "message": "Product category: TATA Profile Sheets\nRequired quantity: 25 sheets\nMessage: Project enquiry",
+            "product_name": "TATA Profile Sheets",
+            "quantity": "25 sheets",
+            "message": "Project enquiry",
         }
-        with patch("app.main.engine", EnquiryEngine()):
+        with (
+            patch("app.main.engine", EnquiryEngine()),
+            patch(
+                "app.main.send_customer_enquiry_email",
+                return_value={"email_sent": True, "email_status": "sent"},
+            ) as send_email,
+        ):
             response = self.client.post("/api/enquiries", json=payload)
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {"status": "received", "reference": "enquiry-reference"})
+        self.assertEqual(response.json()["status"], "received")
+        self.assertTrue(response.json()["email_sent"])
         self.assertEqual(captured["full_name"], payload["full_name"])
         self.assertEqual(captured["phone"], payload["phone"])
         self.assertEqual(captured["location"], payload["location"])
         self.assertIn("TATA Profile Sheets", str(captured["message"]))
         self.assertIn("25 sheets", str(captured["message"]))
+        self.assertEqual(send_email.call_args.kwargs["product_name"], "TATA Profile Sheets")
+        self.assertEqual(send_email.call_args.kwargs["quantity"], "25 sheets")
+
+    def test_customer_enquiry_validation_rejects_bad_email(self) -> None:
+        response = self.client.post(
+            "/api/enquiries",
+            json={
+                "full_name": "Customer",
+                "phone": "9876543210",
+                "email": "invalid",
+                "message": "Product enquiry",
+            },
+        )
+        self.assertEqual(response.status_code, 422)
+
+    def test_customer_enquiry_duplicate_does_not_send_second_email(self) -> None:
+        class EnquiryConnection:
+            def __enter__(self) -> "EnquiryConnection":
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback) -> None:
+                return None
+
+            def execute(self, statement, params):
+                if "from public.enquiries" in str(statement).lower():
+                    return FakeProfileResult(
+                        [{"id": "existing-reference", "created_at": datetime.now(timezone.utc)}]
+                    )
+                return FakeProfileResult([])
+
+        class EnquiryEngine:
+            def begin(self) -> EnquiryConnection:
+                return EnquiryConnection()
+
+        with (
+            patch("app.main.engine", EnquiryEngine()),
+            patch("app.main.send_customer_enquiry_email") as send_email,
+        ):
+            response = self.client.post(
+                "/api/enquiries",
+                json={
+                    "full_name": "Test Customer",
+                    "phone": "9876543210",
+                    "email": "customer@example.com",
+                    "product_name": "UPVC Sheets",
+                    "message": "Please share product details.",
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "duplicate")
+        send_email.assert_not_called()
+
+    def test_customer_enquiry_email_failure_is_explicit(self) -> None:
+        class EnquiryConnection:
+            def __enter__(self) -> "EnquiryConnection":
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback) -> None:
+                return None
+
+            def execute(self, statement, params):
+                if "from public.enquiries" in str(statement).lower():
+                    return FakeProfileResult([])
+                if "insert into public.enquiries" in str(statement).lower():
+                    return FakeProfileResult(
+                        [{"id": "saved-reference", "created_at": datetime.now(timezone.utc)}]
+                    )
+                return FakeProfileResult([])
+
+        class EnquiryEngine:
+            def begin(self) -> EnquiryConnection:
+                return EnquiryConnection()
+
+        with (
+            patch("app.main.engine", EnquiryEngine()),
+            patch(
+                "app.main.send_customer_enquiry_email",
+                return_value={"email_sent": False, "email_status": "SMTP unavailable"},
+            ),
+        ):
+            response = self.client.post(
+                "/api/enquiries",
+                json={
+                    "full_name": "Test Customer",
+                    "phone": "9876543210",
+                    "message": "Please share product details.",
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "recorded_notification_failed")
+        self.assertFalse(response.json()["email_sent"])
+        self.assertEqual(response.json()["email_status"], "SMTP unavailable")
+
+    def test_enquiry_email_uses_fixed_business_recipient_and_html_template(self) -> None:
+        class FakeSMTP:
+            message = None
+
+            def __init__(self, host, port, timeout):
+                self.host = host
+                self.port = port
+                self.timeout = timeout
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return None
+
+            def starttls(self):
+                return None
+
+            def login(self, username, password):
+                return None
+
+            def send_message(self, message):
+                self.message = message
+                return {}
+
+        smtp = FakeSMTP("smtp.example.invalid", 587, 10)
+        settings = SimpleNamespace(
+            smtp_host="smtp.example.invalid",
+            smtp_port=587,
+            smtp_user="sender@example.invalid",
+            smtp_password="test-only",
+            smtp_from_email="",
+        )
+        with (
+            patch("app.services.notifications.get_settings", return_value=settings),
+            patch("app.services.notifications.smtplib.SMTP", return_value=smtp),
+        ):
+            result = send_customer_enquiry_email(
+                full_name="Test Customer",
+                phone="9876543210",
+                email="customer@example.com",
+                product_name="Linear Profile Sheets",
+                quantity="20 sheets",
+                location="Kalligudi",
+                message="Please share details.",
+                submitted_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            )
+        self.assertTrue(result["email_sent"])
+        assert smtp.message is not None
+        self.assertEqual(str(smtp.message["To"]), ENQUIRY_NOTIFICATION_RECIPIENT)
+        self.assertIn("OMKARA STEEL ROOFING", smtp.message.get_body(preferencelist=("html",)).get_content())
+        self.assertIn("Linear Profile Sheets", smtp.message.get_body(preferencelist=("html",)).get_content())
+
+    def test_product_assistant_uses_only_selected_verified_product_facts(self) -> None:
+        product = {
+            "product_name": "TATA Profile Sheet",
+            "category_name": "Profile Sheets",
+            "brand": "TATA",
+            "thickness": 0.45,
+            "description": "Verified sheet description.",
+        }
+        provider_result = {
+            "content": "This profile sheet is listed by TATA. Contact the business to confirm options.",
+        }
+        with (
+            patch("app.main.engine", FakeProfileEngine(product)),
+            patch("app.main.call_ai_provider", new=AsyncMock(return_value=provider_result)) as call_provider,
+        ):
+            response = self.client.post(
+                "/api/ai/product-explanation",
+                json={"product_id": "11111111-1111-1111-1111-111111111111"},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["message"], provider_result["content"])
+        message = call_provider.call_args.args[0][-1]["content"]
+        self.assertIn("TATA Profile Sheet", message)
+        self.assertNotIn("customer", message.lower())
+
+    def test_development_cors_includes_local_admin_frontend_origin(self) -> None:
+        origins = configured_cors_origins("development", "https://customer.example")
+        self.assertIn("http://localhost:5174", origins)
+        self.assertIn("https://customer.example", origins)
 
     def test_ai_without_configuration_is_safe(self) -> None:
-        response = self.client.post("/api/ai/chat", json={"message": "What is available?"})
+        with patch(
+            "app.main.ai_configuration",
+            return_value={"provider": "", "api_key": "", "model": "", "base_url": ""},
+        ):
+            response = self.client.post("/api/ai/chat", json={"message": "What is available?"})
         self.assertIn(response.status_code, {503, 502})
         self.assertNotIn("api_key", response.text.lower())
 
@@ -180,6 +418,104 @@ class RoofverseApiTests(unittest.TestCase):
             response = self.client.get("/api/auth/bootstrap/status")
         self.assertEqual(response.status_code, 503)
         self.assertNotIn("owner_exists", response.json())
+
+    def test_bootstrap_auth_rejection_logs_sanitized_provider_error(self) -> None:
+        service_key = "sb_secret_test-only-private"
+        bootstrap_secret = "bootstrap-secret-private"
+        payload = OwnerBootstrapRequest(
+            email="owner@example.com",
+            password="OwnerPassword!456",
+            full_name="M. Muthumari",
+        )
+        fake_response = FakeProviderResponse(
+            401,
+            {
+                "code": "invalid_api_key",
+                "message": (
+                    "Rejected owner@example.com, M. Muthumari, "
+                    "password=OwnerPassword!456, phone 6380805468, "
+                    "sb_secret_test-only-private, bootstrap-secret-private"
+                ),
+            },
+        )
+        fake_client = FakeAuthClient(fake_response)
+        fake_engine = FakeBootstrapEngine()
+
+        with (
+            patch("app.main.engine", fake_engine),
+            patch("app.main.settings.bootstrap_secret", bootstrap_secret),
+            patch("app.main.settings.supabase_url", "https://project.supabase.co"),
+            patch("app.main.settings.supabase_service_role_key", service_key),
+            patch("app.main.httpx.AsyncClient", return_value=fake_client),
+            self.assertLogs("app.main", level="WARNING") as captured_logs,
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                asyncio.run(bootstrap_owner(payload, bootstrap_secret))
+
+        self.assertEqual(raised.exception.status_code, 502)
+        self.assertEqual(
+            fake_client.last_url,
+            "https://project.supabase.co/auth/v1/admin/users",
+        )
+        self.assertEqual(fake_client.last_headers["apikey"], service_key)
+        self.assertNotIn("Authorization", fake_client.last_headers)
+        self.assertEqual(
+            fake_client.last_payload,
+            {
+                "email": payload.email,
+                "password": payload.password,
+                "email_confirm": True,
+                "user_metadata": {"full_name": payload.full_name},
+            },
+        )
+        self.assertEqual(fake_engine.connection.admin_profile_inserts, 0)
+        log_output = "\n".join(captured_logs.output)
+        self.assertIn("stage=create_auth_user", log_output)
+        self.assertIn("status=401", log_output)
+        self.assertIn("key_format=secret_key", log_output)
+        self.assertIn("provider_error_code=invalid_api_key", log_output)
+        for sensitive_value in (
+            service_key,
+            bootstrap_secret,
+            payload.email,
+            payload.password,
+            payload.full_name,
+            "6380805468",
+        ):
+            self.assertNotIn(sensitive_value, log_output)
+
+    def test_legacy_service_role_jwt_keeps_bearer_header(self) -> None:
+        service_key = "eyJhbGci.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.signature"
+        headers = _supabase_admin_headers(service_key)
+
+        self.assertEqual(_supabase_service_key_format(service_key), "legacy_jwt_shape")
+        self.assertEqual(headers["apikey"], service_key)
+        self.assertEqual(headers["Authorization"], f"Bearer {service_key}")
+
+    def test_bootstrap_timeout_logs_stage_without_exception_details(self) -> None:
+        payload = OwnerBootstrapRequest(
+            email="owner@example.com",
+            password="OwnerPassword!456",
+            full_name="M. Muthumari",
+        )
+        fake_engine = FakeBootstrapEngine()
+
+        with (
+            patch("app.main.engine", fake_engine),
+            patch("app.main.settings.bootstrap_secret", "bootstrap-secret"),
+            patch("app.main.settings.supabase_url", "https://project.supabase.co"),
+            patch("app.main.settings.supabase_service_role_key", "eyJheader.payload.signature"),
+            patch("app.main.httpx.AsyncClient", return_value=FakeTimeoutClient()),
+            self.assertLogs("app.main", level="WARNING") as captured_logs,
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                asyncio.run(bootstrap_owner(payload, "bootstrap-secret"))
+
+        self.assertEqual(raised.exception.status_code, 504)
+        self.assertIn("stage=create_auth_user", captured_logs.output[0])
+        self.assertIn("key_format=legacy_jwt_shape", captured_logs.output[0])
+        self.assertNotIn("test timeout", captured_logs.output[0])
+        self.assertEqual(fake_engine.connection.admin_profile_inserts, 0)
 
     def test_password_change_required_blocks_admin_profile(self) -> None:
         with self.assertRaises(HTTPException) as raised:
@@ -246,9 +582,39 @@ class RoofverseApiTests(unittest.TestCase):
                 "model": "gemini-helium",
                 "input": "User: Connection test",
                 "system_instruction": "Answer briefly.",
+                "store": False,
             },
         )
         self.assertEqual(result["content"], "Gemini is reachable.")
+
+    def test_gemini_interactions_rest_steps_extract_model_text(self) -> None:
+        client = FakeAuthClient(
+            FakeProviderResponse(
+                200,
+                {
+                    "steps": [
+                        {
+                            "type": "model_output",
+                            "content": [{"type": "text", "text": "The connection is working."}],
+                        }
+                    ]
+                },
+            )
+        )
+        config = {
+            "provider": "gemini",
+            "api_key": "test-key",
+            "model": "gemini-helium",
+            "base_url": "",
+        }
+        with (
+            patch("app.main.ai_configuration", return_value=config),
+            patch("app.main.httpx.AsyncClient", return_value=client),
+        ):
+            result = asyncio.run(
+                call_ai_provider([{"role": "user", "content": "Connection test"}])
+            )
+        self.assertEqual(result["content"], "The connection is working.")
 
     def test_gemini_api_error_reports_provider_message_without_key(self) -> None:
         client = FakeAuthClient(
@@ -445,10 +811,14 @@ class RoofverseApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 401)
 
     def test_session_refresh_requires_supabase_configuration(self) -> None:
-        response = self.client.post(
-            "/api/auth/refresh",
-            json={"refresh_token": "test-only"},
-        )
+        with (
+            patch("app.main.settings.supabase_url", ""),
+            patch("app.main.settings.supabase_anon_key", ""),
+        ):
+            response = self.client.post(
+                "/api/auth/refresh",
+                json={"refresh_token": "test-only"},
+            )
         self.assertEqual(response.status_code, 503)
 
 

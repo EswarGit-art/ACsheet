@@ -1,8 +1,16 @@
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? 'http://127.0.0.1:8000'
+const configuredApiBaseUrl = import.meta.env.VITE_API_BASE_URL?.trim().replace(/\/+$/, '')
+const API_BASE_URL = configuredApiBaseUrl || (import.meta.env.DEV ? 'http://127.0.0.1:8000' : '')
 const ACCESS_TOKEN_KEY = 'roofverse_admin_token'
 const REFRESH_TOKEN_KEY = 'roofverse_admin_refresh_token'
 
 export type ApiError = Error & { status?: number }
+
+export function getAdminApiUrl(path: string): string {
+  if (!API_BASE_URL) {
+    throw new Error('Production admin API URL is missing. Set VITE_API_BASE_URL to the existing Render backend URL.')
+  }
+  return `${API_BASE_URL}${path}`
+}
 
 type AuthTokens = {
   access_token: string
@@ -37,7 +45,7 @@ async function fetchWithToken(path: string, options: RequestInit, token: string 
   }
   if (token) headers.set('Authorization', `Bearer ${token}`)
   else headers.delete('Authorization')
-  return fetch(`${API_BASE_URL}${path}`, {
+  return fetch(getAdminApiUrl(path), {
     ...options,
     headers,
   })
@@ -49,8 +57,9 @@ async function refreshAdminSession(): Promise<{ accessToken?: string; unavailabl
     clearAdminSession()
     return {}
   }
+  const refreshUrl = getAdminApiUrl('/api/auth/refresh')
   try {
-    const response = await fetch(`${API_BASE_URL}/api/auth/refresh`, {
+    const response = await fetch(refreshUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ refresh_token: refreshToken }),
@@ -96,7 +105,7 @@ async function request(path: string, options: RequestInit = {}) {
 
 export function resolveAssetUrl(url?: string | null): string {
   if (!url) return ''
-  if (url.startsWith('/uploads/')) return `${API_BASE_URL}${url}`
+  if (url.startsWith('/uploads/')) return getAdminApiUrl(url)
   return url
 }
 
@@ -178,7 +187,7 @@ export const adminApi = {
 }
 
 export async function getHealth(): Promise<{ status: string }> {
-  const response = await fetch(`${API_BASE_URL}/health`)
+  const response = await fetch(getAdminApiUrl('/health'))
   if (!response.ok) {
     throw new Error(`Health check failed with status ${response.status}`)
   }

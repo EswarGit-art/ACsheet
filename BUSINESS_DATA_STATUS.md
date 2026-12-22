@@ -3,6 +3,7 @@
 ## Confirmed or supplied
 
 - Shop: OMKARA STEEL ROOFING
+- Owner name provided for business settings: M. Muthumari
 - Address: 121/2A, Unnipatti Main Road, Kalligudi
 - WhatsApp: 8270479749
 - Maps location: Unnipatti
@@ -15,7 +16,7 @@
 
 ## Pending confirmation
 
-- Owner identity conflict between P. Muthumari and A. Marimuthu
+- Confirm the existing business-settings owner record is updated to M. Muthumari; older source data also referenced A. Marimuthu
 - Phone identity conflict between 6380805468 and prior contact 9677734563
 - Delivery coverage
 - Payment methods

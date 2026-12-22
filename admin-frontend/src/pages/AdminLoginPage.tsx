@@ -1,23 +1,39 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { loginAdmin } from '../services/api'
+import { getAdminApiUrl, loginAdmin } from '../services/api'
 
 export default function AdminLoginPage() {
   const navigate = useNavigate()
   const [showPassword, setShowPassword] = useState(false)
   const [loading, setLoading] = useState(false)
-  const [error, setError] = useState('')
-  const [ownerStatus, setOwnerStatus] = useState('checking')
+  const [apiConfigurationError] = useState(() => {
+    try {
+      getAdminApiUrl('/api/auth/bootstrap/status')
+      return ''
+    } catch (issue) {
+      return issue instanceof Error ? issue.message : 'Production admin API URL is not configured.'
+    }
+  })
+  const [error, setError] = useState(apiConfigurationError)
+  const [ownerStatus, setOwnerStatus] = useState(apiConfigurationError ? 'unknown' : 'checking')
 
   useEffect(() => {
-    fetch(`${import.meta.env.VITE_API_BASE_URL ?? 'http://127.0.0.1:8000'}/api/auth/bootstrap/status`)
+    if (apiConfigurationError) return
+    let active = true
+    fetch(getAdminApiUrl('/api/auth/bootstrap/status'))
       .then((response) => {
         if (!response.ok) throw new Error('Owner setup status is unavailable.')
         return response.json()
       })
-      .then((status) => setOwnerStatus(status.owner_exists ? 'exists' : 'missing'))
-      .catch(() => setOwnerStatus('unknown'))
-  }, [])
+      .then((status) => {
+        if (active) setOwnerStatus(status.owner_exists ? 'exists' : 'missing')
+      })
+      .catch(() => {
+        if (!active) return
+        setOwnerStatus('unknown')
+      })
+    return () => { active = false }
+  }, [apiConfigurationError])
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()

@@ -1028,7 +1028,7 @@ export function SettingsPage() {
         <form className="settings-form" onSubmit={submit}>
           <section><header><p className="eyebrow">Identity</p><h2>Business information</h2></header><div className="settings-grid">
             <label>Shop name<input name="shop_name" defaultValue={String(data.shop_name ?? 'OMKARA STEEL ROOFING')} /></label>
-            <label>Owner name<input name="owner_name" defaultValue={String(data.owner_name ?? 'P. Muthumari')} /></label>
+            <label>Owner name<input name="owner_name" defaultValue={String(data.owner_name ?? 'M. Muthumari')} /></label>
             <label>Contact number<input name="contact_number" defaultValue={String(data.contact_number ?? '6380805468')} /></label>
             <label>WhatsApp number<input name="whatsapp_number" defaultValue={String(data.whatsapp_number ?? '8270479749')} /></label>
             <label className="wide">Business address<textarea name="address" rows={3} defaultValue={String(data.address ?? '121/2A, Unnipatti Main Road, Kalligudi.')} /></label>

@@ -42,7 +42,7 @@ class InMemoryEcommerceDB:
         self.business_settings = {
             "id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
             "shop_name": "OMKARA STEEL ROOFING",
-            "owner_name": "P. Muthumari",
+            "owner_name": "M. Muthumari",
             "contact_number": "6380805468",
             "whatsapp_number": "8270479749",
             "address": "121/2A, Unnipatti Main Road, Kalligudi.",
