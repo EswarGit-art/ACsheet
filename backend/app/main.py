@@ -1257,6 +1257,139 @@ def admin_categories(
     return [dict(row) for row in rows]
 
 
+@app.get("/api/admin/diagnostics/schema")
+def admin_schema_diagnostic(
+    admin: dict[str, Any] = Depends(get_admin_profile),
+    db: Engine = Depends(public_database),
+) -> dict[str, Any]:
+    with db.connect() as connection:
+        column_rows = connection.execute(
+            text(
+                """
+                with requested(table_name, column_name) as (
+                    values
+                        ('categories', 'display_order'),
+                        ('products', 'sku'),
+                        ('products', 'unit'),
+                        ('products', 'is_purchasable'),
+                        ('products', 'low_stock_threshold'),
+                        ('products', 'variants')
+                )
+                select
+                    requested.table_name,
+                    requested.column_name,
+                    (attribute.attname is not null) as present,
+                    case
+                        when attribute.attname is null then null
+                        else pg_catalog.format_type(attribute.atttypid, attribute.atttypmod)
+                    end as data_type
+                from requested
+                left join pg_catalog.pg_namespace as namespace
+                    on namespace.nspname = 'public'
+                left join pg_catalog.pg_class as relation
+                    on relation.relnamespace = namespace.oid
+                    and relation.relname = requested.table_name
+                    and relation.relkind in ('r', 'p', 'v', 'm', 'f')
+                left join pg_catalog.pg_attribute as attribute
+                    on attribute.attrelid = relation.oid
+                    and attribute.attname = requested.column_name
+                    and attribute.attnum > 0
+                    and not attribute.attisdropped
+                order by requested.table_name, requested.column_name
+                """
+            )
+        ).mappings().all()
+
+        ledger_metadata = connection.execute(
+            text(
+                """
+                with ledger as (
+                    select relation.oid
+                    from pg_catalog.pg_class as relation
+                    join pg_catalog.pg_namespace as namespace
+                        on namespace.oid = relation.relnamespace
+                    where namespace.nspname = 'supabase_migrations'
+                      and relation.relname = 'schema_migrations'
+                      and relation.relkind in ('r', 'p')
+                )
+                select
+                    exists (select 1 from ledger) as ledger_present,
+                    exists (
+                        select 1
+                        from ledger
+                        join pg_catalog.pg_attribute as attribute
+                            on attribute.attrelid = ledger.oid
+                        where attribute.attname = 'version'
+                          and attribute.attnum > 0
+                          and not attribute.attisdropped
+                    ) as has_version,
+                    exists (
+                        select 1
+                        from ledger
+                        join pg_catalog.pg_attribute as attribute
+                            on attribute.attrelid = ledger.oid
+                        where attribute.attname = 'name'
+                          and attribute.attnum > 0
+                          and not attribute.attisdropped
+                    ) as has_name
+                """
+            )
+        ).mappings().one()
+
+        if not ledger_metadata["ledger_present"]:
+            migration_status = "ledger_not_found"
+        elif not ledger_metadata["has_version"] and not ledger_metadata["has_name"]:
+            migration_status = "ledger_unrecognized"
+        else:
+            if ledger_metadata["has_version"] and ledger_metadata["has_name"]:
+                migration_query = text(
+                    """
+                    select exists (
+                        select 1
+                        from supabase_migrations.schema_migrations
+                        where version::text in ('013', '13', '013_ecommerce_platform')
+                           or version::text like '013%'
+                           or name::text like '013_ecommerce_platform%'
+                    )
+                    """
+                )
+            elif ledger_metadata["has_version"]:
+                migration_query = text(
+                    """
+                    select exists (
+                        select 1
+                        from supabase_migrations.schema_migrations
+                        where version::text in ('013', '13', '013_ecommerce_platform')
+                           or version::text like '013%'
+                    )
+                    """
+                )
+            else:
+                migration_query = text(
+                    """
+                    select exists (
+                        select 1
+                        from supabase_migrations.schema_migrations
+                        where name::text like '013_ecommerce_platform%'
+                    )
+                    """
+                )
+            migration_status = (
+                "recorded"
+                if connection.execute(migration_query).scalar_one()
+                else "not_recorded"
+            )
+
+    columns = {
+        f"{row['table_name']}.{row['column_name']}": {
+            "present": bool(row["present"]),
+            "data_type": row["data_type"],
+        }
+        for row in column_rows
+    }
+    return {"columns": columns, "migration_013": migration_status}
+
+
 class BrandPayload(BaseModel):
     name: str
     slug: str

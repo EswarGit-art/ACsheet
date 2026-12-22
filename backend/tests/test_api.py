@@ -120,6 +120,82 @@ class FakeFailingDatabaseEngine:
         return FakeFailingDatabaseConnection()
 
 
+class FakeSchemaDiagnosticResult:
+    def __init__(
+        self,
+        rows: list[dict[str, object]] | None = None,
+        row: dict[str, object] | None = None,
+        scalar: bool | None = None,
+    ) -> None:
+        self.rows = rows or []
+        self.row = row
+        self.scalar = scalar
+
+    def mappings(self) -> "FakeSchemaDiagnosticResult":
+        return self
+
+    def all(self) -> list[dict[str, object]]:
+        return self.rows
+
+    def one(self) -> dict[str, object]:
+        if self.row is None:
+            raise AssertionError("Expected one metadata row.")
+        return self.row
+
+    def scalar_one(self) -> bool:
+        if self.scalar is None:
+            raise AssertionError("Expected one migration status value.")
+        return self.scalar
+
+
+class FakeSchemaDiagnosticConnection:
+    def __init__(
+        self,
+        column_rows: list[dict[str, object]],
+        ledger_metadata: dict[str, bool],
+        migration_recorded: bool,
+    ) -> None:
+        self.column_rows = column_rows
+        self.ledger_metadata = ledger_metadata
+        self.migration_recorded = migration_recorded
+        self.statements: list[str] = []
+
+    def __enter__(self) -> "FakeSchemaDiagnosticConnection":
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        return None
+
+    def execute(self, statement, params=None) -> FakeSchemaDiagnosticResult:
+        query = str(statement)
+        self.statements.append(query)
+        normalized_query = query.lower()
+        if "with requested(table_name, column_name)" in normalized_query:
+            return FakeSchemaDiagnosticResult(rows=self.column_rows)
+        if "as ledger_present" in normalized_query:
+            return FakeSchemaDiagnosticResult(row=self.ledger_metadata)
+        if "from supabase_migrations.schema_migrations" in normalized_query:
+            return FakeSchemaDiagnosticResult(scalar=self.migration_recorded)
+        raise AssertionError("Unexpected schema diagnostic query.")
+
+
+class FakeSchemaDiagnosticEngine:
+    def __init__(
+        self,
+        column_rows: list[dict[str, object]],
+        ledger_metadata: dict[str, bool],
+        migration_recorded: bool = False,
+    ) -> None:
+        self.connection = FakeSchemaDiagnosticConnection(
+            column_rows,
+            ledger_metadata,
+            migration_recorded,
+        )
+
+    def connect(self) -> FakeSchemaDiagnosticConnection:
+        return self.connection
+
+
 class FakeProfileResult:
     def __init__(self, profiles: list[dict[str, object]]) -> None:
         self.profiles = profiles
@@ -437,6 +513,186 @@ class RoofverseApiTests(unittest.TestCase):
     def test_protected_admin_route_requires_token(self) -> None:
         response = self.client.get("/api/admin/dashboard")
         self.assertEqual(response.status_code, 401)
+
+    def test_schema_diagnostic_requires_authentication(self) -> None:
+        response = self.client.get("/api/admin/diagnostics/schema")
+        self.assertEqual(response.status_code, 401)
+
+    def test_schema_diagnostic_rejects_forbidden_admin(self) -> None:
+        def forbidden_admin() -> dict[str, object]:
+            raise HTTPException(status_code=403, detail="Active administrator access required.")
+
+        with patch.dict(
+            app.dependency_overrides,
+            {get_admin_profile: forbidden_admin},
+        ):
+            response = self.client.get("/api/admin/diagnostics/schema")
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_schema_diagnostic_returns_column_types_and_recorded_migration(self) -> None:
+        expected_columns = {
+            "categories.display_order": ("integer", True),
+            "products.sku": ("text", True),
+            "products.unit": ("text", True),
+            "products.is_purchasable": ("boolean", True),
+            "products.low_stock_threshold": ("integer", True),
+            "products.variants": ("jsonb", True),
+        }
+        column_rows = [
+            {
+                "table_name": key.split(".", 1)[0],
+                "column_name": key.split(".", 1)[1],
+                "present": present,
+                "data_type": data_type,
+            }
+            for key, (data_type, present) in expected_columns.items()
+        ]
+        database = FakeSchemaDiagnosticEngine(
+            column_rows,
+            {"ledger_present": True, "has_version": True, "has_name": True},
+            migration_recorded=True,
+        )
+        with patch.dict(
+            app.dependency_overrides,
+            {
+                get_admin_profile: lambda: {"role": "admin"},
+                public_database: lambda: database,
+            },
+        ):
+            response = self.client.get("/api/admin/diagnostics/schema")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {
+                "columns": {
+                    key: {"present": present, "data_type": data_type}
+                    for key, (data_type, present) in expected_columns.items()
+                },
+                "migration_013": "recorded",
+            },
+        )
+        self.assertTrue(database.connection.statements)
+        for statement in database.connection.statements:
+            self.assertRegex(statement.lstrip(), r"(?i)^(with|select)\b")
+            self.assertNotRegex(
+                statement,
+                r"(?i)\b(insert|update|delete|alter|create|drop|truncate)\b",
+            )
+        self.assertNotIn("sql", response.json())
+        self.assertNotIn("credentials", response.text.lower())
+
+    def test_schema_diagnostic_reports_missing_columns_and_no_ledger(self) -> None:
+        column_rows = [
+            {
+                "table_name": table_name,
+                "column_name": column_name,
+                "present": False,
+                "data_type": None,
+            }
+            for table_name, column_name in (
+                ("categories", "display_order"),
+                ("products", "sku"),
+                ("products", "unit"),
+                ("products", "is_purchasable"),
+                ("products", "low_stock_threshold"),
+                ("products", "variants"),
+            )
+        ]
+        database = FakeSchemaDiagnosticEngine(
+            column_rows,
+            {"ledger_present": False, "has_version": False, "has_name": False},
+        )
+        with patch.dict(
+            app.dependency_overrides,
+            {
+                get_admin_profile: lambda: {"role": "owner"},
+                public_database: lambda: database,
+            },
+        ):
+            response = self.client.get("/api/admin/diagnostics/schema")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(
+            all(
+                not column["present"] and column["data_type"] is None
+                for column in response.json()["columns"].values()
+            )
+        )
+        self.assertEqual(response.json()["migration_013"], "ledger_not_found")
+        self.assertEqual(len(database.connection.statements), 2)
+
+    def test_schema_diagnostic_reports_unrecognized_and_unrecorded_ledgers(self) -> None:
+        column_rows = [
+            {
+                "table_name": table_name,
+                "column_name": column_name,
+                "present": False,
+                "data_type": None,
+            }
+            for table_name, column_name in (
+                ("categories", "display_order"),
+                ("products", "sku"),
+                ("products", "unit"),
+                ("products", "is_purchasable"),
+                ("products", "low_stock_threshold"),
+                ("products", "variants"),
+            )
+        ]
+        cases = (
+            (
+                {"ledger_present": True, "has_version": False, "has_name": False},
+                False,
+                "ledger_unrecognized",
+                2,
+            ),
+            (
+                {"ledger_present": True, "has_version": True, "has_name": True},
+                False,
+                "not_recorded",
+                3,
+            ),
+        )
+        for ledger_metadata, recorded, expected_status, expected_query_count in cases:
+            with self.subTest(expected_status=expected_status):
+                database = FakeSchemaDiagnosticEngine(
+                    column_rows,
+                    ledger_metadata,
+                    migration_recorded=recorded,
+                )
+                with patch.dict(
+                    app.dependency_overrides,
+                    {
+                        get_admin_profile: lambda: {"role": "owner"},
+                        public_database: lambda: database,
+                    },
+                ):
+                    response = self.client.get("/api/admin/diagnostics/schema")
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["migration_013"], expected_status)
+                self.assertEqual(len(response.json()["columns"]), 6)
+                self.assertEqual(
+                    len(database.connection.statements),
+                    expected_query_count,
+                )
+
+    def test_schema_diagnostic_does_not_expose_database_error_details(self) -> None:
+        with patch.dict(
+            app.dependency_overrides,
+            {
+                get_admin_profile: lambda: {"role": "owner"},
+                public_database: lambda: FakeFailingDatabaseEngine(),
+            },
+        ):
+            with self.assertLogs("app.main", level="ERROR"):
+                response = self.client.get("/api/admin/diagnostics/schema")
+
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn("public.", response.text.lower())
+        self.assertNotIn("select", response.text.lower())
+        self.assertNotIn("sqlstate", response.text.lower())
 
     def test_bootstrap_status_without_database_is_safe(self) -> None:
         with patch("app.main.engine", None):
