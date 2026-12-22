@@ -5,7 +5,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
+from psycopg.errors import InsufficientPrivilege, UndefinedColumn, UndefinedTable
+from sqlalchemy.exc import ProgrammingError
 
 from app.main import (
     app,
@@ -17,7 +19,10 @@ from app.main import (
     OwnerBootstrapRequest,
     _supabase_admin_headers,
     _supabase_service_key_format,
+    sqlalchemy_exception_handler,
     sqlalchemy_database_url,
+    public_database,
+    optional_database,
 )
 from app.services.notifications import ENQUIRY_NOTIFICATION_RECIPIENT, send_customer_enquiry_email
 
@@ -93,6 +98,26 @@ class FakeBootstrapEngine:
 
     def begin(self) -> FakeBootstrapConnection:
         return self.connection
+
+
+class FakeFailingDatabaseConnection:
+    def __enter__(self) -> "FakeFailingDatabaseConnection":
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        return None
+
+    def execute(self, statement, params=None):
+        raise ProgrammingError(
+            str(statement),
+            params,
+            UndefinedColumn("simulated undefined column"),
+        )
+
+
+class FakeFailingDatabaseEngine:
+    def connect(self) -> FakeFailingDatabaseConnection:
+        return FakeFailingDatabaseConnection()
 
 
 class FakeProfileResult:
@@ -418,6 +443,138 @@ class RoofverseApiTests(unittest.TestCase):
             response = self.client.get("/api/auth/bootstrap/status")
         self.assertEqual(response.status_code, 503)
         self.assertNotIn("owner_exists", response.json())
+
+    def test_database_error_logs_wrapped_psycopg_diagnostics_without_sensitive_data(self) -> None:
+        cases = (
+            (UndefinedTable("simulated relation failure"), "42P01", "undefined_table_check_migrations"),
+            (UndefinedColumn("simulated column failure"), "42703", "undefined_column_check_migrations"),
+            (InsufficientPrivilege("simulated privilege failure"), "42501", "permission_or_rls_check"),
+        )
+        sensitive_email = "private.customer@example.test"
+        sensitive_credential = "private-test-credential"
+        statement = (
+            "SELECT product_name FROM public.products "
+            "WHERE customer_email = 'private.customer@example.test' AND api_key = :api_key"
+        )
+
+        for driver_error, sqlstate, migration_hint in cases:
+            with self.subTest(driver_error=type(driver_error).__name__):
+                request = Request(
+                    {
+                        "type": "http",
+                        "http_version": "1.1",
+                        "method": "GET",
+                        "scheme": "https",
+                        "path": "/api/admin/products",
+                        "query_string": b"",
+                        "headers": [],
+                        "server": ("test", 443),
+                        "client": ("127.0.0.1", 1),
+                    }
+                )
+                request.scope["route"] = SimpleNamespace(path="/api/admin/products")
+                error = ProgrammingError(
+                    statement,
+                    {
+                        "customer_email": sensitive_email,
+                        "api_key": sensitive_credential,
+                    },
+                    driver_error,
+                )
+
+                with self.assertLogs("app.main", level="ERROR") as captured_logs:
+                    response = asyncio.run(sqlalchemy_exception_handler(request, error))
+
+                log_output = "\n".join(captured_logs.output)
+                self.assertIn("endpoint=/api/admin/products", log_output)
+                self.assertIn("operation=SELECT", log_output)
+                self.assertIn("exception_type=ProgrammingError", log_output)
+                self.assertIn(f"driver_exception_type={type(driver_error).__name__}", log_output)
+                self.assertIn(f"sqlstate={sqlstate}", log_output)
+                self.assertIn("database_object=public.products", log_output)
+                self.assertIn("database_column=unknown", log_output)
+                self.assertIn(f"migration_hint={migration_hint}", log_output)
+                self.assertRegex(log_output, r"query_fingerprint=[0-9a-f]{16}")
+                self.assertNotIn(sensitive_email, log_output)
+                self.assertNotIn(sensitive_credential, log_output)
+                self.assertNotIn(statement, log_output)
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(
+                    response.body,
+                    b'{"detail":"Database operation unavailable. Verify Supabase configuration and migration status."}',
+                )
+
+    def test_database_error_logs_driver_reported_column_without_query_text(self) -> None:
+        statement = "SELECT low_stock_threshold FROM public.products"
+        driver_error = SimpleNamespace(
+            sqlstate="42703",
+            diag=SimpleNamespace(
+                schema_name="public",
+                table_name="products",
+                column_name="low_stock_threshold",
+            ),
+        )
+        error = ProgrammingError(statement, {}, driver_error)
+        request = Request(
+            {
+                "type": "http",
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "https",
+                "path": "/api/admin/products",
+                "query_string": b"",
+                "headers": [],
+                "server": ("test", 443),
+                "client": ("127.0.0.1", 1),
+            }
+        )
+        request.scope["route"] = SimpleNamespace(path="/api/admin/products")
+
+        with self.assertLogs("app.main", level="ERROR") as captured_logs:
+            asyncio.run(sqlalchemy_exception_handler(request, error))
+
+        log_output = "\n".join(captured_logs.output)
+        self.assertIn("database_object=public.products", log_output)
+        self.assertIn("database_column=low_stock_threshold", log_output)
+        self.assertNotIn(statement, log_output)
+
+    def test_admin_database_endpoints_log_wrapped_driver_errors(self) -> None:
+        endpoints = (
+            "/api/admin/categories",
+            "/api/admin/products",
+            "/api/admin/brands",
+            "/api/admin/dashboard",
+            "/api/brands",
+        )
+        for endpoint in endpoints:
+            with self.subTest(endpoint=endpoint):
+                dependency_overrides = (
+                    {optional_database: lambda: FakeFailingDatabaseEngine()}
+                    if endpoint == "/api/brands"
+                    else {
+                        get_admin_profile: lambda: {"role": "owner"},
+                        public_database: lambda: FakeFailingDatabaseEngine(),
+                    }
+                )
+                with patch.dict(app.dependency_overrides, dependency_overrides):
+                    with self.assertLogs("app.main", level="ERROR") as captured_logs:
+                        response = self.client.get(endpoint)
+
+                self.assertEqual(response.status_code, 503)
+                log_output = "\n".join(captured_logs.output)
+                self.assertIn(f"endpoint={endpoint}", log_output)
+                self.assertIn("exception_type=ProgrammingError", log_output)
+                self.assertIn("driver_exception_type=UndefinedColumn", log_output)
+                self.assertIn("sqlstate=42703", log_output)
+                self.assertIn("query_fingerprint=", log_output)
+                self.assertNotIn("from public.", log_output.lower())
+
+    def test_public_brands_does_not_return_empty_on_missing_database(self) -> None:
+        with patch.dict(app.dependency_overrides, {optional_database: lambda: None}):
+            response = self.client.get("/api/brands")
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["detail"], "Database integration pending.")
 
     def test_bootstrap_auth_rejection_logs_sanitized_provider_error(self) -> None:
         service_key = "sb_secret_test-only-private"

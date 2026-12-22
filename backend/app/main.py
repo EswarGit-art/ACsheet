@@ -199,6 +199,75 @@ app.add_middleware(
 @app.exception_handler(SQLAlchemyError)
 async def sqlalchemy_exception_handler(request, exc: SQLAlchemyError):
     from fastapi.responses import JSONResponse
+
+    route = request.scope.get("route")
+    endpoint = getattr(route, "path", None) or "unmatched"
+    statement = getattr(exc, "statement", None) or ""
+    normalized_statement = re.sub(r"\s+", " ", statement).strip()
+    fingerprint_statement = re.sub(r"'(?:''|[^'])*'", "?", normalized_statement)
+    fingerprint_statement = re.sub(r"\b\d+(?:\.\d+)?\b", "?", fingerprint_statement)
+    query_fingerprint = (
+        hashlib.sha256(fingerprint_statement.encode("utf-8")).hexdigest()[:16]
+        if fingerprint_statement
+        else "unavailable"
+    )
+    operation_match = re.match(
+        r"\s*(SELECT|INSERT|UPDATE|DELETE|ALTER|CREATE|DROP|TRUNCATE|WITH)\b",
+        normalized_statement,
+        flags=re.IGNORECASE,
+    )
+    operation = operation_match.group(1).upper() if operation_match else "unknown"
+    object_match = re.search(
+        r"\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+"
+        r"(?:(public|auth)\.)?([A-Za-z_][A-Za-z0-9_]*)",
+        normalized_statement,
+        flags=re.IGNORECASE,
+    )
+    driver_error = getattr(exc, "orig", None)
+    diagnostic = getattr(driver_error, "diag", None)
+    diagnostic_schema = getattr(diagnostic, "schema_name", None)
+    diagnostic_table = getattr(diagnostic, "table_name", None)
+    database_object = (
+        f"{diagnostic_schema}.{diagnostic_table}"
+        if diagnostic_schema and diagnostic_table
+        else diagnostic_table
+        if diagnostic_table
+        else f"{object_match.group(1).lower()}.{object_match.group(2)}"
+        if object_match and object_match.group(1)
+        else object_match.group(2)
+        if object_match
+        else "unknown"
+    )
+    database_column = getattr(diagnostic, "column_name", None) or "unknown"
+    sqlstate = (
+        getattr(driver_error, "sqlstate", None)
+        or getattr(driver_error, "pgcode", None)
+        or getattr(diagnostic, "sqlstate", None)
+    )
+    if not isinstance(sqlstate, str) or not re.fullmatch(r"[0-9A-Z]{5}", sqlstate):
+        sqlstate = "unavailable"
+    migration_hints = {
+        "42P01": "undefined_table_check_migrations",
+        "42703": "undefined_column_check_migrations",
+        "42883": "undefined_function_check_migrations",
+        "42501": "permission_or_rls_check",
+        "23503": "foreign_key_constraint_check",
+        "23505": "unique_constraint_check",
+    }
+    logger.error(
+        "Database operation failed: endpoint=%s operation=%s query_fingerprint=%s "
+        "exception_type=%s driver_exception_type=%s sqlstate=%s "
+        "database_object=%s database_column=%s migration_hint=%s",
+        endpoint,
+        operation,
+        query_fingerprint,
+        type(exc).__name__,
+        type(driver_error).__name__ if driver_error is not None else "unavailable",
+        sqlstate,
+        database_object,
+        database_column,
+        migration_hints.get(sqlstate, "unclassified"),
+    )
     return JSONResponse(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         content={"detail": "Database operation unavailable. Verify Supabase configuration and migration status."},
@@ -1199,21 +1268,21 @@ class BrandPayload(BaseModel):
 @app.get("/api/brands")
 def public_brands(db: Engine | None = Depends(optional_database)) -> list[dict[str, Any]]:
     if db is None:
-        return []
-    try:
-        with db.connect() as connection:
-            rows = connection.execute(
-                text(
-                    """
-                    select id::text, name, slug, description, logo_url
-                    from public.brands
-                    where is_active = true
-                    order by name
-                    """
-                )
-            ).mappings().all()
-    except psycopg_errors.UndefinedTable:
-        return []
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database integration pending.",
+        )
+    with db.connect() as connection:
+        rows = connection.execute(
+            text(
+                """
+                select id::text, name, slug, description, logo_url
+                from public.brands
+                where is_active = true
+                order by name
+                """
+            )
+        ).mappings().all()
     return [dict(row) for row in rows]
 
 
@@ -1222,19 +1291,16 @@ def admin_brands(
     db: Engine = Depends(public_database),
     admin: dict[str, Any] = Depends(get_admin_profile),
 ) -> list[dict[str, Any]]:
-    try:
-        with db.connect() as connection:
-            rows = connection.execute(
-                text(
-                    """
-                    select id::text, name, slug, description, logo_url, is_active
-                    from public.brands
-                    order by name
-                    """
-                )
-            ).mappings().all()
-    except psycopg_errors.UndefinedTable:
-        raise HTTPException(status_code=503, detail="Brand schema migration is pending.")
+    with db.connect() as connection:
+        rows = connection.execute(
+            text(
+                """
+                select id::text, name, slug, description, logo_url, is_active
+                from public.brands
+                order by name
+                """
+            )
+        ).mappings().all()
     return [dict(row) for row in rows]
 
 
@@ -1244,20 +1310,17 @@ def create_brand(
     db: Engine = Depends(public_database),
     admin: dict[str, Any] = Depends(get_admin_profile),
 ) -> dict[str, Any]:
-    try:
-        with db.begin() as connection:
-            row = connection.execute(
-                text(
-                    """
-                    insert into public.brands (name, slug, description, logo_url, is_active)
-                    values (:name, :slug, :description, :logo_url, :is_active)
-                    returning id::text, name, slug, description, logo_url, is_active
-                    """
-                ),
-                payload.model_dump(),
-            ).mappings().first()
-    except psycopg_errors.UndefinedTable:
-        raise HTTPException(status_code=503, detail="Brand schema migration is pending.")
+    with db.begin() as connection:
+        row = connection.execute(
+            text(
+                """
+                insert into public.brands (name, slug, description, logo_url, is_active)
+                values (:name, :slug, :description, :logo_url, :is_active)
+                returning id::text, name, slug, description, logo_url, is_active
+                """
+            ),
+            payload.model_dump(),
+        ).mappings().first()
     return dict(row)
 
 
@@ -1268,23 +1331,20 @@ def update_brand(
     db: Engine = Depends(public_database),
     admin: dict[str, Any] = Depends(get_admin_profile),
 ) -> dict[str, Any]:
-    try:
-        with db.begin() as connection:
-            row = connection.execute(
-                text(
-                    """
-                    update public.brands
-                    set name=:name, slug=:slug, description=:description,
-                        logo_url=:logo_url, is_active=:is_active,
-                        updated_at=timezone('utc', now())
-                    where id=cast(:brand_id as uuid)
-                    returning id::text, name, slug, description, logo_url, is_active
-                    """
-                ),
-                {**payload.model_dump(), "brand_id": brand_id},
-            ).mappings().first()
-    except psycopg_errors.UndefinedTable:
-        raise HTTPException(status_code=503, detail="Brand schema migration is pending.")
+    with db.begin() as connection:
+        row = connection.execute(
+            text(
+                """
+                update public.brands
+                set name=:name, slug=:slug, description=:description,
+                    logo_url=:logo_url, is_active=:is_active,
+                    updated_at=timezone('utc', now())
+                where id=cast(:brand_id as uuid)
+                returning id::text, name, slug, description, logo_url, is_active
+                """
+            ),
+            {**payload.model_dump(), "brand_id": brand_id},
+        ).mappings().first()
     if row is None:
         raise HTTPException(status_code=404, detail="Brand not found.")
     return dict(row)
@@ -1296,14 +1356,11 @@ def delete_brand(
     db: Engine = Depends(public_database),
     admin: dict[str, Any] = Depends(get_admin_profile),
 ) -> dict[str, str]:
-    try:
-        with db.begin() as connection:
-            result = connection.execute(
-                text("delete from public.brands where id=cast(:brand_id as uuid)"),
-                {"brand_id": brand_id},
-            )
-    except psycopg_errors.UndefinedTable:
-        raise HTTPException(status_code=503, detail="Brand schema migration is pending.")
+    with db.begin() as connection:
+        result = connection.execute(
+            text("delete from public.brands where id=cast(:brand_id as uuid)"),
+            {"brand_id": brand_id},
+        )
     if result.rowcount == 0:
         raise HTTPException(status_code=404, detail="Brand not found.")
     return {"status": "deleted"}
@@ -2296,52 +2353,38 @@ def admin_dashboard(
         customer_count = connection.execute(
             text("select count(*) from public.customers")
         ).scalar_one()
-        try:
-            quotation_count = connection.execute(
-                text("select count(*) from public.quotations")
-            ).scalar_one()
-            pending_quotations = connection.execute(
-                text("select count(*) from public.quotations where status='pending'")
-            ).scalar_one()
-        except psycopg_errors.UndefinedTable:
-            quotation_count = 0
-            pending_quotations = 0
-        try:
-            order_stats = connection.execute(
-                text(
-                    """
-                    select
-                        count(*) as total_orders,
-                        count(*) filter (where status in ('pending', 'pending_confirmation')) as pending_orders,
-                        count(*) filter (where status = 'confirmed') as confirmed_orders,
-                        coalesce(sum(total_amount) filter (where payment_status = 'paid' and status <> 'cancelled'), 0) as revenue_paid,
-                        coalesce(sum(total_amount) filter (where payment_status in ('pending', 'unpaid') and status <> 'cancelled'), 0) as pending_payments
-                    from public.orders
-                    """
-                )
-            ).mappings().first()
-            recent_order_rows = connection.execute(
-                text(
-                    """
-                    select o.id::text, o.order_number, o.total_amount, o.status,
-                           o.payment_status, o.payment_method, o.created_at,
-                           c.full_name as customer_name
-                    from public.orders o
-                    join public.customers c on c.id = o.customer_id
-                    order by o.created_at desc
-                    limit 6
-                    """
-                )
-            ).mappings().all()
-        except psycopg_errors.UndefinedTable:
-            order_stats = {
-                "total_orders": 0,
-                "pending_orders": 0,
-                "confirmed_orders": 0,
-                "revenue_paid": 0,
-                "pending_payments": 0,
-            }
-            recent_order_rows = []
+        quotation_count = connection.execute(
+            text("select count(*) from public.quotations")
+        ).scalar_one()
+        pending_quotations = connection.execute(
+            text("select count(*) from public.quotations where status='pending'")
+        ).scalar_one()
+        order_stats = connection.execute(
+            text(
+                """
+                select
+                    count(*) as total_orders,
+                    count(*) filter (where status in ('pending', 'pending_confirmation')) as pending_orders,
+                    count(*) filter (where status = 'confirmed') as confirmed_orders,
+                    coalesce(sum(total_amount) filter (where payment_status = 'paid' and status <> 'cancelled'), 0) as revenue_paid,
+                    coalesce(sum(total_amount) filter (where payment_status in ('pending', 'unpaid') and status <> 'cancelled'), 0) as pending_payments
+                from public.orders
+                """
+            )
+        ).mappings().first()
+        recent_order_rows = connection.execute(
+            text(
+                """
+                select o.id::text, o.order_number, o.total_amount, o.status,
+                       o.payment_status, o.payment_method, o.created_at,
+                       c.full_name as customer_name
+                from public.orders o
+                join public.customers c on c.id = o.customer_id
+                order by o.created_at desc
+                limit 6
+                """
+            )
+        ).mappings().all()
     return {
         "products": product_count,
         "low_stock_products": low_stock_count,
