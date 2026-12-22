@@ -14,6 +14,7 @@ export function HomePage() {
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const { business } = useStore()
+  const colourCoatedReference = CATEGORY_REFERENCES.find((category) => category.slug === 'colour-coated-roofing-sheets')
 
   useEffect(() => {
     let active = true
@@ -45,7 +46,11 @@ export function HomePage() {
             </div>
           </div>
           <div className="roof-stage">
-            <img src="/assets/products/color-coated-profile.jpg" alt="Profiled metal roofing sheet, illustrative reference" />
+            <ProductPhoto
+              src={colourCoatedReference?.image}
+              alt={colourCoatedReference?.imageAlt || 'Colour-coated roofing sheet'}
+              label={colourCoatedReference?.name || 'Colour Coated Roofing Sheets'}
+            />
             <p className="roof-caption">Illustrative material reference · verified stock listed in catalogue</p>
           </div>
         </section>
@@ -56,17 +61,21 @@ export function HomePage() {
             <h2>Shop by material category.</h2>
           </div>
           <div className="category-strip-grid">
-            {CATEGORY_REFERENCES.map((category, index) => (
-              <NavLink key={category.slug} to={`/products?category=${encodeURIComponent(category.slug)}`} className="category-tile">
-                <div className="category-tile-media">
-                  <ProductPhoto src={getLocalProductImage(category.slug)} alt={category.name} label={category.name} />
-                </div>
-                <div className="category-tile-body">
-                  <span>{String(index + 1).padStart(2, '0')}</span>
-                  <h3>{category.name}</h3>
-                </div>
-              </NavLink>
-            ))}
+            {CATEGORY_REFERENCES.map((category, index) => {
+              const localImage = getLocalProductImage(category.slug)
+              return (
+                <NavLink key={category.slug} to={`/products?category=${encodeURIComponent(category.slug)}`} className="category-tile">
+                  <div className="category-tile-media">
+                    <ProductPhoto src={localImage || category.image} alt={category.imageAlt} label={category.name} />
+                    {!localImage && category.image ? <span className="photo-disclaimer">{category.note}</span> : null}
+                  </div>
+                  <div className="category-tile-body">
+                    <span>{String(index + 1).padStart(2, '0')}</span>
+                    <h3>{category.name}</h3>
+                  </div>
+                </NavLink>
+              )
+            })}
           </div>
           <NavLink className="section-link" to="/categories">Explore full category specifications <span>↗</span></NavLink>
         </section>

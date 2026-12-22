@@ -48,40 +48,43 @@ inventory, a specific brand endorsement or a confirmed product specification.
 - Owner: OMKARA STEEL ROOFING
 - Usage status: Confirmed supplied logo asset
 
-## Product reference photographs used or retained locally
+## Product reference photographs displayed
 
 These are illustrative licensed references, not OMKARA-owned photographs,
 verified inventory, brand endorsements or proof of product availability.
-Each active Unsplash reference below links to its source page and the
-[Unsplash License](https://unsplash.com/license), subject to the license
-restrictions.
+Each active Unsplash reference below links to its source page, which confirms
+the depicted subject and states that it is free to use under the
+[Unsplash License](https://unsplash.com/license), subject to that license's
+restrictions. Unsplash's license states that photos may be used for commercial
+and noncommercial purposes without permission or attribution.
 
 | Local asset | Reference shown | Photographer / source page | Use and limitation |
 |---|---|---|---|
-| `customer-frontend/public/assets/products/color-coated-profile.jpg` | Red profiled metal roof | chris robert, [Unsplash photo](https://unsplash.com/photos/brown-wooden-wall-under-blue-sky-during-daytime-ms07HdgOZow) | Home hero and colour-coated category reference; not OMKARA stock. |
-| `customer-frontend/public/assets/products/corrugated-sheet-profile.jpg` | Silver corrugated metal surface | [Unresolved Unsplash source page](https://unsplash.com/photos/white-and-black-striped-textile-A6iKktKiiLk) | Retained locally but not displayed: the source page/license could not be independently confirmed. Tata category uses a pending-photo placeholder until a verifiable source is available. |
-| `customer-frontend/public/assets/products/tile-profile-reference.jpg` | Dark grey roof tiles | Michael Jasmund, [Unsplash photo](https://unsplash.com/photos/dark-grey-roof-tiles-pattern-m_vEaZizd2s) | Gallery-only roof-tile surface reference; not a metal tile-profile sheet. |
-| `customer-frontend/public/assets/products/ms-steel-pipes.jpg` | Stacked steel pipes | the blowup, [Unsplash photo](https://unsplash.com/photos/gray-plastic-cups-on-wooden-table-lqx_D7xIZ2o) | Illustrative pipe reference; not OMKARA stock or a grade/dimension claim. |
-| `customer-frontend/public/assets/products/roof-ventilator.jpg` | Roof-mounted turbine ventilator | Guille B, [Unsplash photo](https://unsplash.com/photos/a-roof-ventilator-on-top-of-a-building-under-construction-TiDbh0K2Is4) | Illustrative ventilator reference; not a product model or availability claim. |
-| `customer-frontend/public/assets/products/roofing-screw-reference.jpg` | Metal screw fastener | FlyD, [Unsplash photo](https://unsplash.com/photos/silver-screw-on-white-table-b-x9iFcCkb8) | Generic fastener reference; washer, coating, size and stock are unverified. |
+| `customer-frontend/public/assets/products/color-coated-profile.jpg` | Red profiled colour-coated metal roof | chris robert, [Unsplash photo](https://unsplash.com/photos/brown-wooden-wall-under-blue-sky-during-daytime-ms07HdgOZow) | Home hero, category pages and category-matched cards; illustrates a sheet profile and coating, not OMKARA stock or a specific product model. |
+| `customer-frontend/public/assets/products/roof-ventilator.jpg` | Roof-mounted turbine ventilator | Guille B, [Unsplash photo](https://unsplash.com/photos/a-roof-ventilator-on-top-of-a-building-under-construction-TiDbh0K2Is4) | Category pages and category-matched cards; illustrative ventilator reference, not a product model or availability claim. |
 
-The customer UI labels reference photographs as illustrative and not OMKARA
-inventory. Product specifications, brands, prices and stock must be confirmed
-separately in the catalogue.
+The customer UI labels these category-level photographs as illustrative and
+not OMKARA inventory. They are used only where the depicted subject matches
+the category. Product-specific admin or locally added photos take precedence.
 
-## Categories using technical profile illustrations (awaiting owner photographs)
+## Categories awaiting verified product photographs
 
-The following categories use original repository-authored technical profile SVG
-illustrations rather than unrelated buildings or unverified photos. They are
-explicitly labeled as technical diagrams in the UI until owner-supplied product
-photographs are uploaded through Admin:
+No matching commercial-use photograph was verified for these categories.
+They use the neutral photo-pending fallback instead of diagrams or a different
+product image:
 
-1. `customer-frontend/public/assets/products/illustrations/tata-profile.svg` — Trapezoidal steel sheet profile (Tata Profile Sheets)
-2. `customer-frontend/public/assets/products/illustrations/tile-profile.svg` — Stepped wave tile profile (Tile / Indian Tile Sheets)
-3. `customer-frontend/public/assets/products/illustrations/linear-profile.svg` — Linear standing-seam profile (Linear Profile Sheets)
-4. `customer-frontend/public/assets/products/illustrations/upvc-sheet.svg` — Corrugated UPVC sheet profile (UPVC Sheets)
-5. `customer-frontend/public/assets/products/illustrations/puf-panel.svg` — PUF insulated sandwich roof panel cross-section (PUF Roofing Sheets)
-6. `customer-frontend/public/assets/products/illustrations/polycarbonate-sheet.svg` — Multiwall polycarbonate daylight panel (Polycarbonate Sheets)
+1. TATA Profile Sheets — genuine TATA product photograph
+2. Tile Profile / Indian Tile Sheets — metal tile-profile photograph
+3. Linear Profile Sheets — real linear-profile sheet photograph
+4. UPVC Sheets — real UPVC roofing sheet photograph
+5. MS Pipes — square or rectangular mild-steel pipe photograph
+6. PUF Roofing Sheets — real insulated sandwich panel photograph
+7. Polycarbonate Sheets — real translucent sheet photograph
+8. Zinc and Aluminium Roofing Screws — roofing screw and washer photograph
 
-Owner-supplied photographs uploaded via Admin Media & Product Gallery override
-illustrations automatically when published.
+Existing local references that do not meet the requested identity criteria
+remain in the repository but are no longer displayed as product/category
+photographs. This includes round MS pipes, a generic screw without verified
+roofing washer/material identity, a roof-tile surface, and technical SVG
+diagrams, plus an unverified corrugated-sheet source. Product-specific Admin
+images and matching local images continue to take precedence when available.

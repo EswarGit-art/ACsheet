@@ -31,9 +31,13 @@ export function ProductFlipCard({ product }: { product: Product }) {
   const [hovering, setHovering] = useState(false)
   const [manuallyControlled, setManuallyControlled] = useState(false)
   const isFlipped = manuallyControlled ? flipped : hovering
+  const categoryImage = category?.image || ''
   const imageSource = productImage && failedImageSource !== productImage
     ? productImage
-    : localImage && failedImageSource !== localImage ? localImage : ''
+    : localImage && failedImageSource !== localImage
+      ? localImage
+      : categoryImage && failedImageSource !== categoryImage ? categoryImage : ''
+  const isCategoryReference = Boolean(imageSource && imageSource === categoryImage && imageSource !== productImage && imageSource !== localImage)
 
   const description = product.description?.trim() || category?.description || 'Contact OMKARA STEEL ROOFING to confirm product details and suitability for your project.'
   const whatsappMessage = `Hello OMKARA STEEL ROOFING, I am interested in ${product.product_name}. Please share the available specifications and quotation.`
@@ -78,13 +82,16 @@ export function ProductFlipCard({ product }: { product: Product }) {
         >
           <div className="product-flip-image">
             {imageSource ? (
-              <img
-                src={imageSource}
-                alt={product.product_name}
-                loading="lazy"
-                decoding="async"
-                onError={() => setFailedImageSource(imageSource)}
-              />
+              <>
+                <img
+                  src={imageSource}
+                  alt={isCategoryReference ? category?.imageAlt || product.product_name : product.product_name}
+                  loading="lazy"
+                  decoding="async"
+                  onError={() => setFailedImageSource(imageSource)}
+                />
+                {isCategoryReference ? <span className="product-photo-disclaimer">{category?.note}</span> : null}
+              </>
             ) : (
               <ProductPhotoFallback label={product.product_name} />
             )}

@@ -41,16 +41,21 @@ export function CategoriesPage() {
   const categoriesToShow = liveCategories.length > 0
     ? liveCategories.map((c, idx) => {
         const refMatch = CATEGORY_REFERENCES.find((r) => r.slug === c.slug || r.name.toLowerCase() === c.name.toLowerCase())
+        const localImage = getLocalProductImage(c.slug)
         return {
           slug: c.slug,
           name: c.name,
           description: c.description || refMatch?.description || 'Browse verified products in this category.',
-          image: c.image_url ? resolveAssetUrl(c.image_url) : (getLocalProductImage(c.slug) || ''),
-          imageAlt: c.name,
+          image: c.image_url ? resolveAssetUrl(c.image_url) : (localImage || refMatch?.image || ''),
+          imageAlt: c.image_url || localImage ? c.name : refMatch?.imageAlt || c.name,
+          note: c.image_url || localImage ? '' : refMatch?.note || 'Verified product photo pending',
           index: idx,
         }
       })
-    : CATEGORY_REFERENCES.map((r, idx) => ({ ...r, image: getLocalProductImage(r.slug) || '', imageAlt: r.name, index: idx }))
+    : CATEGORY_REFERENCES.map((r, idx) => {
+        const localImage = getLocalProductImage(r.slug)
+        return { ...r, image: localImage || r.image, note: localImage ? '' : r.note, index: idx }
+      })
 
   return (
     <PageFrame className="categories-page">
@@ -64,6 +69,7 @@ export function CategoriesPage() {
           <article className="category-card category-reference-card" key={category.slug}>
             <div className="category-card-image">
               <ProductPhoto src={category.image} alt={category.imageAlt} label={category.name} />
+              {category.image && category.note ? <span className="photo-disclaimer">{category.note}</span> : null}
             </div>
             <span>{String(category.index + 1).padStart(2, '0')}</span>
             <h2>{category.name}</h2>
@@ -84,14 +90,16 @@ export function GalleryPage() {
       <PageHeading
         eyebrow="Material references"
         title="Visual reference gallery"
-        text="Licensed stock references and technical profile diagrams. Owner-supplied yard and sheet photographs replace diagrams when uploaded in Admin."
+        text="Licensed illustrative product references currently available. Categories without a verified product photo use a neutral placeholder instead of an unrelated image or diagram."
       />
       <div className="gallery-grid">
         {GALLERY_REFERENCES.map((reference) => (
           <article className="gallery-card" key={reference.slug}>
-            <img src={reference.image} alt={reference.imageAlt} loading="lazy" />
+            <ProductPhoto src={reference.image} alt={reference.imageAlt} label={reference.name} />
             <div className="gallery-card-copy">
-              <p className="eyebrow">{reference.sourceUrl ? 'Illustrative reference' : 'Technical diagram'}</p>
+              <p className="eyebrow">
+                {reference.sourceUrl ? 'Illustrative reference' : reference.image ? 'Verified product photo' : 'Photo pending'}
+              </p>
               <h2>{reference.name}</h2>
               <p>{reference.description}</p>
               {reference.sourceUrl && reference.sourceName ? (
