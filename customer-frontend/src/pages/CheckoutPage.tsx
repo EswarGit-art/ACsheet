@@ -554,7 +554,7 @@ export function CheckoutPage() {
                       <button type="button" className="text-link-btn" onClick={() => setStep(2)}>Edit</button>
                     </div>
                     {deliveryMethod === 'store_pickup' && !houseBuilding ? (
-                      <p>Store Pickup — 121/2A, Unnipatti Main Road, Kalligudi</p>
+                      <p>Store Pickup — 121/2A, Unnipatti Main Road, Kalligudi.</p>
                     ) : (
                       <p>{houseBuilding}, {street}{area ? `, ${area}` : ''}<br />{city}{district ? `, ${district}` : ''}, {stateName} — {pinCode}</p>
                     )}

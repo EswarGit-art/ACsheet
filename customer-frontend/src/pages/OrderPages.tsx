@@ -134,7 +134,7 @@ function OrderDetailsCard({
           <div style={{ marginBottom: 14 }}>
             <strong>Delivery Address ({order.delivery_method})</strong>
             {order.delivery_address_snapshot?.pickup ? (
-              <p className="pending-note">Store Pickup — OMKARA STEEL ROOFING, 121/2A, Unnipatti Main Road, Kalligudi</p>
+              <p className="pending-note">Store Pickup — OMKARA STEEL ROOFING, 121/2A, Unnipatti Main Road, Kalligudi.</p>
             ) : order.delivery_address_snapshot ? (
               <p className="pending-note">
                 {String(order.delivery_address_snapshot.house_building ?? '')}, {String(order.delivery_address_snapshot.street ?? '')}

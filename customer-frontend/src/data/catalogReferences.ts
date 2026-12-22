@@ -9,11 +9,13 @@ export type ProductCategoryReference = {
   note: string
 }
 
+export const OFFICIAL_BRANDS = ['TATA', 'JSW Steel', 'Jindal Steel', 'Colour Shine', 'Tiger Brand']
+
 export const CATEGORY_REFERENCES: ProductCategoryReference[] = [
   {
     slug: 'colour-coated-roofing-sheets',
     name: 'Colour Coated Roofing Sheets',
-    description: 'Pre-painted galvanized and galvalume profiled metal sheets for industrial, commercial, and residential roofing.',
+    description: 'Colour-coated metal roofing sheets in available profiles and colours. Confirm the current options, thickness and price for your project.',
     image: '/assets/products/color-coated-profile.jpg',
     imageAlt: 'Profiled colour coated metal roofing sheets; illustrative reference',
     sourceName: 'chris robert / Unsplash',
@@ -22,16 +24,16 @@ export const CATEGORY_REFERENCES: ProductCategoryReference[] = [
   },
   {
     slug: 'tata-profile-sheets',
-    name: 'Tata Profile Sheets',
-    description: 'Trapezoidal steel roofing profiles. Brand availability, gauge, and pricing are shown when verified in the catalogue.',
+    name: 'TATA Profile Sheets',
+    description: 'TATA-branded profiled roofing sheets. Confirm available profiles, thickness options and pricing before ordering.',
     image: '/assets/products/illustrations/tata-profile.svg',
     imageAlt: 'Technical trapezoidal steel sheet profile diagram',
     note: 'Technical profile diagram · owner photos pending',
   },
   {
     slug: 'tile-indian-tile-sheets',
-    name: 'Tile / Indian Tile Sheets',
-    description: 'Stepped-wave metal roofing sheets crafted to combine traditional tile aesthetics with steel durability.',
+    name: 'Tile Profile / Indian Tile Sheets',
+    description: 'Metal roofing sheets with a tile-style profile. Ask us to confirm available designs, colours and product details.',
     image: '/assets/products/illustrations/tile-profile.svg',
     imageAlt: 'Technical Indian tile metal roofing sheet diagram',
     note: 'Technical profile diagram · owner photos pending',
@@ -39,7 +41,7 @@ export const CATEGORY_REFERENCES: ProductCategoryReference[] = [
   {
     slug: 'linear-profile-sheets',
     name: 'Linear Profile Sheets',
-    description: 'Clean architectural standing-rib roofing and cladding profiles for modern warehouses and commercial facades.',
+    description: 'Linear-profile roofing sheets for projects that call for a clean, regular roof pattern. Confirm the available profile and finish.',
     image: '/assets/products/illustrations/linear-profile.svg',
     imageAlt: 'Technical linear standing-seam profile sheet diagram',
     note: 'Technical profile diagram · owner photos pending',
@@ -47,7 +49,7 @@ export const CATEGORY_REFERENCES: ProductCategoryReference[] = [
   {
     slug: 'upvc-sheets',
     name: 'UPVC Sheets',
-    description: 'Corrosion-resistant, heat-insulated UPVC roofing sheets suited for coastal, chemical, and industrial sheds.',
+    description: 'UPVC roofing sheets for building and roofing projects. Confirm product details and suitability for your application with our team.',
     image: '/assets/products/illustrations/upvc-sheet.svg',
     imageAlt: 'Technical UPVC corrugated roofing sheet diagram',
     note: 'Technical profile diagram · owner photos pending',
@@ -55,7 +57,7 @@ export const CATEGORY_REFERENCES: ProductCategoryReference[] = [
   {
     slug: 'ms-pipes',
     name: 'MS Pipes',
-    description: 'Mild steel structural tubes and purlin pipes for roof trusses, rafters, and shed framing.',
+    description: 'MS pipes for roofing structures and other fabrication requirements. Sizes, availability and pricing are confirmed on enquiry.',
     image: '/assets/products/ms-steel-pipes.jpg',
     imageAlt: 'Stacked steel pipes; illustrative reference',
     sourceName: 'the blowup / Unsplash',
@@ -65,7 +67,7 @@ export const CATEGORY_REFERENCES: ProductCategoryReference[] = [
   {
     slug: 'puf-roofing-sheets',
     name: 'PUF Roofing Sheets',
-    description: 'Polyurethane-foam insulated sandwich roof panels engineered for thermal and acoustic efficiency.',
+    description: 'PUF roofing sheets for projects requiring an insulated roofing product. Ask us to confirm construction, available options and suitability.',
     image: '/assets/products/illustrations/puf-panel.svg',
     imageAlt: 'Technical PUF insulated sandwich roof panel cross-section diagram',
     note: 'Technical cross-section · owner photos pending',
@@ -73,7 +75,7 @@ export const CATEGORY_REFERENCES: ProductCategoryReference[] = [
   {
     slug: 'polycarbonate-sheets',
     name: 'Polycarbonate Sheets',
-    description: 'UV-protected translucent skylight and daylighting sheets for industrial sheds, pergolas, and canopies.',
+    description: 'Translucent polycarbonate sheets for roofing and daylighting applications. Confirm the available type and installation requirements.',
     image: '/assets/products/illustrations/polycarbonate-sheet.svg',
     imageAlt: 'Technical polycarbonate daylight sheet diagram',
     note: 'Technical profile diagram · owner photos pending',
@@ -81,7 +83,7 @@ export const CATEGORY_REFERENCES: ProductCategoryReference[] = [
   {
     slug: 'ventilator-fans',
     name: 'Ventilator Fans',
-    description: 'Wind-driven industrial roof turbine ventilators for continuous hot-air extraction without electricity.',
+    description: 'Ventilator fans for roof ventilation. Ask us about available models and suitability for your building.',
     image: '/assets/products/roof-ventilator.jpg',
     imageAlt: 'Roof-mounted turbine ventilator; illustrative reference',
     sourceName: 'Guille B / Unsplash',
@@ -90,8 +92,8 @@ export const CATEGORY_REFERENCES: ProductCategoryReference[] = [
   },
   {
     slug: 'zinc-and-aluminium-screws',
-    name: 'Zinc and Aluminium Screws',
-    description: 'Self-drilling roofing fasteners with EPDM sealing washers in zinc and aluminium coatings.',
+    name: 'Zinc and Aluminium Roofing Screws',
+    description: 'Zinc and aluminium roofing screws for sheet fixing. Confirm the compatible fastener for your roofing material.',
     image: '/assets/products/roofing-screw-reference.jpg',
     imageAlt: 'Metal roofing screw fastener; illustrative reference',
     sourceName: 'FlyD / Unsplash',

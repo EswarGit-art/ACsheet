@@ -130,6 +130,42 @@ class RoofverseApiTests(unittest.TestCase):
         self.assertEqual(products.status_code, 200)
         self.assertEqual(products.json(), [])
 
+    def test_customer_enquiry_is_saved_with_product_details(self) -> None:
+        captured: dict[str, object] = {}
+
+        class EnquiryConnection:
+            def __enter__(self) -> "EnquiryConnection":
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback) -> None:
+                return None
+
+            def execute(self, statement, params):
+                captured.update(params)
+                return FakeProfileResult([{"id": "enquiry-reference"}])
+
+        class EnquiryEngine:
+            def begin(self) -> EnquiryConnection:
+                return EnquiryConnection()
+
+        payload = {
+            "full_name": "Test Customer",
+            "phone": "9876543210",
+            "email": "customer@example.com",
+            "location": "Kalligudi",
+            "message": "Product category: TATA Profile Sheets\nRequired quantity: 25 sheets\nMessage: Project enquiry",
+        }
+        with patch("app.main.engine", EnquiryEngine()):
+            response = self.client.post("/api/enquiries", json=payload)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"status": "received", "reference": "enquiry-reference"})
+        self.assertEqual(captured["full_name"], payload["full_name"])
+        self.assertEqual(captured["phone"], payload["phone"])
+        self.assertEqual(captured["location"], payload["location"])
+        self.assertIn("TATA Profile Sheets", str(captured["message"]))
+        self.assertIn("25 sheets", str(captured["message"]))
+
     def test_ai_without_configuration_is_safe(self) -> None:
         response = self.client.post("/api/ai/chat", json={"message": "What is available?"})
         self.assertIn(response.status_code, {503, 502})

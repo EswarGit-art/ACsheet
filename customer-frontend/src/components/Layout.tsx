@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import { NavLink, useNavigate } from 'react-router-dom'
 import { useStore } from '../context/storeContextDef'
-import { getHealth, sendAIMessage } from '../services/api'
+import { getHealth, normalizePhoneInput, sendAIMessage } from '../services/api'
 
 const WHATSAPP = '8270479749'
 
@@ -99,6 +99,10 @@ export function Header() {
 export function Footer() {
   const [health, setHealth] = useState('checking')
   const { business } = useStore()
+  const whatsappLocalNumber = normalizePhoneInput(business?.whatsapp_number || WHATSAPP)
+  const whatsappNumber = `91${/^\d{10}$/.test(whatsappLocalNumber) ? whatsappLocalNumber : WHATSAPP}`
+  const phoneLocalNumber = normalizePhoneInput(business?.contact_number || '')
+  const phoneNumber = `91${/^\d{10}$/.test(phoneLocalNumber) ? phoneLocalNumber : '6380805468'}`
   useEffect(() => {
     getHealth().then((r) => setHealth(r.status === 'healthy' ? 'online' : 'unavailable')).catch(() => setHealth('unavailable'))
   }, [])
@@ -107,8 +111,8 @@ export function Footer() {
       <div className="footer-main">
         <div>
           <p className="eyebrow">{business?.shop_name || 'OMKARA STEEL ROOFING'}</p>
-          <h2>Industrial roofing materials, built for clear purchasing.</h2>
-          <p className="footer-sub">{business?.opening_hours || '9:00 AM to 7:00 PM'}</p>
+          <h2>Roofing materials and product guidance from OMKARA STEEL ROOFING.</h2>
+          <p className="footer-sub">{business?.opening_hours || '9:00 AM – 7:00 PM'}</p>
         </div>
         <div className="footer-links">
           <NavLink to="/products">All Products</NavLink>
@@ -121,11 +125,12 @@ export function Footer() {
           <NavLink to="/about">About Us</NavLink>
           <NavLink to="/gallery">Gallery</NavLink>
           <NavLink to="/contact">Contact Us</NavLink>
-          <a href={`https://wa.me/91${business?.whatsapp_number || WHATSAPP}`} target="_blank" rel="noreferrer">WhatsApp</a>
+          <a href={`https://wa.me/${whatsappNumber}`} target="_blank" rel="noopener noreferrer">WhatsApp</a>
+          <a href={`tel:+${phoneNumber}`}>Call {business?.contact_number || '6380805468'}</a>
         </div>
       </div>
       <div className="footer-bottom">
-        <address>{business?.address || '121/2A, Unnipatti Main Road, Kalligudi'}</address>
+        <address>{business?.address || '121/2A, Unnipatti Main Road, Kalligudi.'}</address>
         <span>API: {health}</span>
       </div>
     </footer>

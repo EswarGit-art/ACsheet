@@ -2,71 +2,197 @@ import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { NavLink } from 'react-router-dom'
 import { PageFrame, PageHeading } from '../components/Layout'
 import { useStore } from '../context/storeContextDef'
-import { createEnquiry, createQuotation, getProducts, sendAIMessage, type Product } from '../services/api'
+import { CATEGORY_REFERENCES } from '../data/catalogReferences'
+import { createEnquiry, createQuotation, getProducts, normalizePhoneInput, sendAIMessage, type Product } from '../services/api'
 
-const WHATSAPP = '8270479749'
+const BUSINESS_PHONE = '6380805468'
+const BUSINESS_WHATSAPP = '8270479749'
+function indianContactDigits(value: string | null | undefined, fallback: string): string {
+  const localNumber = normalizePhoneInput(value || '')
+  return /^\d{10}$/.test(localNumber) ? `91${localNumber}` : `91${fallback}`
+}
+
+function formatIndianPhone(digits: string): string {
+  const localNumber = digits.slice(-10)
+  return `+91 ${localNumber.slice(0, 5)} ${localNumber.slice(5)}`
+}
 
 export function AboutPage() {
   const { business } = useStore()
   return (
     <PageFrame className="about-page">
       <PageHeading
-        eyebrow="About OMKARA"
-        title="Industrial roofing supply in Kalligudi."
-        text="OMKARA STEEL ROOFING supplies roofing sheets, structural MS pipes, insulated panels, ventilators, and fasteners with transparent specifications."
+        eyebrow="About OMKARA STEEL ROOFING"
+        title="Roofing materials, with clear information."
+        text="OMKARA STEEL ROOFING serves customers from Unnipatti, Kalligudi with roofing sheets, profiles and related materials for a range of building projects."
       />
       <div className="about-layout">
-        <article><p className="eyebrow">Business</p><h2>{business?.shop_name || 'OMKARA STEEL ROOFING'}</h2><p>Owner: {business?.owner_name || 'Marimuthu'}</p></article>
-        <article><p className="eyebrow">Yard & Store</p><h2>Kalligudi</h2><address>{business?.address || '121/2A, Unnipatti Main Road, Kalligudi'}</address><p className="pending-note">Hours: {business?.opening_hours || '9:00 AM to 7:00 PM'}</p></article>
-        <article><p className="eyebrow">Purchasing Clarity</p><h2>Direct Checkout & Quotes</h2><p>Items with verified pricing and stock can be ordered online. Custom cut lengths and unpriced items use direct quotations.</p></article>
+        <article><p className="eyebrow">Business</p><h2>{business?.shop_name || 'OMKARA STEEL ROOFING'}</h2><p>Owner: {business?.owner_name || 'P. Muthumari'}</p></article>
+        <article><p className="eyebrow">Visit our shop</p><h2>Kalligudi</h2><address>{business?.address || '121/2A, Unnipatti Main Road, Kalligudi.'}</address><p className="pending-note">Hours: {business?.opening_hours || '9:00 AM – 7:00 PM'}</p></article>
+        <article><p className="eyebrow">Product information</p><h2>Choose with confidence</h2><p>Ask us to confirm product specifications, current availability and pricing for your requirements before ordering.</p></article>
       </div>
+      <section className="about-facts">
+        <div><p className="eyebrow">Roofing sheets</p><h2>0.30 mm – 0.47 mm</h2><p>Thickness range; confirm the available option for your selected product.</p></div>
+        <div><p className="eyebrow">Installation</p><h2>Customer scope</h2><p>Installation is arranged within the customer's scope.</p></div>
+        <div><p className="eyebrow">Warranty & delivery</p><h2>Confirm for your order</h2><p>Warranty is 5–20 years depending on brand and product. Delivery availability is confirmed based on your location.</p></div>
+      </section>
     </PageFrame>
   )
 }
 
 export function ContactPage() {
   const { business } = useStore()
+  const [loading, setLoading] = useState(false)
   const [status, setStatus] = useState('')
   const [error, setError] = useState('')
+  const [phoneError, setPhoneError] = useState('')
+
+  const callNumber = indianContactDigits(business?.contact_number, BUSINESS_PHONE)
+  const whatsappNumber = indianContactDigits(business?.whatsapp_number, BUSINESS_WHATSAPP)
+  const phoneDisplay = formatIndianPhone(callNumber)
+  const whatsappDisplay = formatIndianPhone(whatsappNumber)
+  const mapsUrl = business?.maps_url?.trim() || 'https://www.google.com/maps/search/?api=1&query=Unnipatti'
+
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     setStatus('')
     setError('')
-    const form = new FormData(event.currentTarget)
+    setPhoneError('')
+    const formElement = event.currentTarget
+    if (!formElement.reportValidity()) return
+    const form = new FormData(formElement)
+    const phone = String(form.get('phone') || '')
+    if (phone.replace(/\D/g, '').replace(/^91/, '').length !== 10) {
+      setPhoneError('Enter a valid 10-digit Indian mobile number.')
+      return
+    }
+    const productCategory = String(form.get('product_category') || '')
+    const quantity = String(form.get('quantity') || '').trim()
+    const message = String(form.get('message') || '').trim()
+    setLoading(true)
     try {
       const result = await createEnquiry({
         full_name: String(form.get('full_name')),
-        phone: String(form.get('phone')),
+        phone,
         email: String(form.get('email') || '') || null,
-        location: String(form.get('location') || '') || null,
-        message: String(form.get('message')),
+        location: String(form.get('location')),
+        message: [
+          `Product category: ${productCategory}`,
+          quantity ? `Required quantity: ${quantity}` : '',
+          `Message: ${message}`,
+        ].filter(Boolean).join('\n'),
       })
       setStatus(`Enquiry received. Reference ${result.reference}`)
-      event.currentTarget.reset()
+      formElement.reset()
     } catch (issue) {
       setError(issue instanceof Error ? issue.message : 'Enquiry could not be submitted.')
+    } finally {
+      setLoading(false)
     }
   }
-  const wa = business?.whatsapp_number || WHATSAPP
+  const whatsappHref = `https://wa.me/${whatsappNumber}`
   return (
     <PageFrame className="contact-page">
-      <PageHeading eyebrow="Contact" title="Speak with OMKARA" text="For product information, custom lengths, and project enquiries." />
-      <div className="contact-grid">
-        <article><p className="eyebrow">Phone</p><p className="contact-value">{business?.contact_number || 'Pending confirmation'}</p><p className="pending-note">Business hours: {business?.opening_hours || '9:00 AM–7:00 PM'}</p></article>
-        <article><p className="eyebrow">WhatsApp</p><a className="contact-value" href={`https://wa.me/91${wa}`} target="_blank" rel="noreferrer">+91 {wa}</a><a className="secondary-action" href={`https://wa.me/91${wa}`} target="_blank" rel="noreferrer">Open WhatsApp</a></article>
-        <article><p className="eyebrow">Visit</p><address>{business?.address || '121/2A, Unnipatti Main Road, Kalligudi'}</address><a className="secondary-action" href={business?.maps_url || 'https://maps.google.com/?q=121%2F2A+Unnipatti+Main+Road+Kalligudi'} target="_blank" rel="noreferrer">Open location</a></article>
+      <section className="contact-hero">
+        <p className="eyebrow">OMKARA STEEL ROOFING · KALLIGUDI</p>
+        <h1>Let's Discuss Your Roofing Requirements</h1>
+        <p>Connect with OMKARA STEEL ROOFING for roofing sheets, profiles and related materials.</p>
+        <a className="contact-hero-action" href={whatsappHref} target="_blank" rel="noopener noreferrer">Send a WhatsApp enquiry <span aria-hidden="true">↗</span></a>
+      </section>
+
+      <div className="contact-content">
+        <section className="contact-information" aria-labelledby="contact-information-title">
+          <div className="contact-section-heading">
+            <p className="eyebrow">Get in touch</p>
+            <h2 id="contact-information-title">Business information</h2>
+          </div>
+          <div className="contact-grid">
+            <article className="contact-card">
+              <span className="contact-card-icon" aria-hidden="true">01</span>
+              <p className="eyebrow">Call us</p>
+              <a className="contact-value" href={`tel:+${callNumber}`}>{phoneDisplay}</a>
+              <a className="contact-card-link" href={`tel:+${callNumber}`}>Call OMKARA <span aria-hidden="true">→</span></a>
+            </article>
+            <article className="contact-card">
+              <span className="contact-card-icon" aria-hidden="true">02</span>
+              <p className="eyebrow">WhatsApp</p>
+              <a className="contact-value" href={whatsappHref} target="_blank" rel="noopener noreferrer">{whatsappDisplay}</a>
+              <a className="contact-card-link" href={whatsappHref} target="_blank" rel="noopener noreferrer">Start a conversation <span aria-hidden="true">↗</span></a>
+            </article>
+            <article className="contact-card">
+              <span className="contact-card-icon" aria-hidden="true">03</span>
+              <p className="eyebrow">Visit our shop</p>
+              <address>{business?.address || '121/2A, Unnipatti Main Road, Kalligudi.'}</address>
+              <a className="contact-card-link" href={mapsUrl} target="_blank" rel="noopener noreferrer">View Unnipatti on Maps <span aria-hidden="true">↗</span></a>
+            </article>
+            <article className="contact-card">
+              <span className="contact-card-icon" aria-hidden="true">04</span>
+              <p className="eyebrow">Business hours</p>
+              <p className="contact-value">{business?.opening_hours || '9:00 AM – 7:00 PM'}</p>
+              <span className="contact-card-note">Contact us during shop hours.</span>
+            </article>
+          </div>
+        </section>
+
+        <section className="contact-enquiry" aria-labelledby="contact-enquiry-title">
+          <div className="contact-enquiry-intro">
+            <p className="eyebrow">Customer enquiry</p>
+            <h2 id="contact-enquiry-title">Tell us what you need.</h2>
+            <p>Share your product and location details. Our team can follow up to confirm product options, pricing and delivery availability.</p>
+            <p className="contact-enquiry-note">Roofing sheet thickness ranges from 0.30 mm to 0.47 mm. Exact options depend on the selected product.</p>
+          </div>
+          <form className="enquiry-form" onSubmit={submit} noValidate>
+            <label>Customer name<input name="full_name" autoComplete="name" required maxLength={120} /></label>
+            <label>Mobile number<input name="phone" type="tel" autoComplete="tel" inputMode="tel" placeholder="10-digit mobile number" aria-describedby={phoneError ? 'contact-phone-error' : undefined} required /></label>
+            {phoneError ? <p className="contact-form-error" id="contact-phone-error" role="alert">{phoneError}</p> : null}
+            <label>Email address <span>(optional)</span><input name="email" type="email" autoComplete="email" maxLength={254} /></label>
+            <label>Product category<select name="product_category" defaultValue="" required>
+              <option value="" disabled>Select a category</option>
+              {CATEGORY_REFERENCES.map((category) => <option value={category.name} key={category.slug}>{category.name}</option>)}
+              <option value="Not sure yet">Not sure yet</option>
+            </select></label>
+            <label>Required quantity <span>(optional)</span><input name="quantity" type="number" min="1" step="1" inputMode="numeric" placeholder="e.g. 25 sheets" /></label>
+            <label>Location<input name="location" autoComplete="address-level2" required maxLength={160} /></label>
+            <label className="wide">Message<textarea name="message" rows={4} required minLength={5} maxLength={2000} /></label>
+            {error ? <p className="contact-form-error" role="alert">{error}</p> : null}
+            {status ? <p className="contact-form-success" role="status">{status}</p> : null}
+            <button className="primary-action" type="submit" disabled={loading}>{loading ? 'Sending enquiry…' : 'Submit enquiry'}</button>
+            <p className="contact-form-footnote">Your enquiry is sent securely to our existing customer enquiry service.</p>
+          </form>
+        </section>
+
+        <section className="contact-map-section" aria-labelledby="contact-map-title">
+          <div className="contact-map-copy">
+            <p className="eyebrow">Find us</p>
+            <h2 id="contact-map-title">Visit us in Unnipatti.</h2>
+            <p>{business?.address || '121/2A, Unnipatti Main Road, Kalligudi.'}</p>
+            <p className="contact-map-disclaimer">The map opens to Unnipatti. Confirm the shop location with us before travelling.</p>
+            <a className="primary-action" href={mapsUrl} target="_blank" rel="noopener noreferrer">Get directions</a>
+          </div>
+          <div className="contact-map-frame">
+            <iframe
+              title="Google Maps search for Unnipatti"
+              src="https://www.google.com/maps?q=Unnipatti&output=embed"
+              loading="lazy"
+              referrerPolicy="no-referrer-when-downgrade"
+              allowFullScreen
+            />
+            <span>Map search area · Unnipatti</span>
+          </div>
+        </section>
+
+        <section className="contact-support">
+          <div>
+            <p className="eyebrow">Product guidance</p>
+            <h2>Need Help Choosing the Right Roofing Material?</h2>
+            <p>Contact our team to discuss your roofing material requirements.</p>
+          </div>
+          <div className="contact-support-actions">
+            <a className="primary-action" href={`tel:+${callNumber}`}>Call {phoneDisplay}</a>
+            <a className="secondary-action" href={whatsappHref} target="_blank" rel="noopener noreferrer">WhatsApp us</a>
+          </div>
+        </section>
       </div>
-      <form className="enquiry-form" onSubmit={submit}>
-        <h2>Send an enquiry</h2>
-        <label>Name<input name="full_name" required /></label>
-        <label>Phone<input name="phone" type="tel" required /></label>
-        <label>Email<input name="email" type="email" /></label>
-        <label>Location<input name="location" /></label>
-        <label className="wide">Message<textarea name="message" rows={5} required /></label>
-        {error ? <p className="error-text">{error}</p> : null}
-        {status ? <p className="success-text">{status}</p> : null}
-        <button className="primary-action" type="submit">Send enquiry</button>
-      </form>
     </PageFrame>
   )
 }

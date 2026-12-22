@@ -1028,15 +1028,15 @@ export function SettingsPage() {
         <form className="settings-form" onSubmit={submit}>
           <section><header><p className="eyebrow">Identity</p><h2>Business information</h2></header><div className="settings-grid">
             <label>Shop name<input name="shop_name" defaultValue={String(data.shop_name ?? 'OMKARA STEEL ROOFING')} /></label>
-            <label>Owner name<input name="owner_name" defaultValue={String(data.owner_name ?? 'Marimuthu')} /></label>
-            <label>Contact number<input name="contact_number" defaultValue={String(data.contact_number ?? 'Pending confirmation')} /></label>
+            <label>Owner name<input name="owner_name" defaultValue={String(data.owner_name ?? 'P. Muthumari')} /></label>
+            <label>Contact number<input name="contact_number" defaultValue={String(data.contact_number ?? '6380805468')} /></label>
             <label>WhatsApp number<input name="whatsapp_number" defaultValue={String(data.whatsapp_number ?? '8270479749')} /></label>
-            <label className="wide">Business address<textarea name="address" rows={3} defaultValue={String(data.address ?? '121/2A, Unnipatti Main Road\nKalligudi')} /></label>
-            <label>Opening hours<input name="opening_hours" defaultValue={String(data.opening_hours ?? '9:00 AM to 7:00 PM')} /></label>
+            <label className="wide">Business address<textarea name="address" rows={3} defaultValue={String(data.address ?? '121/2A, Unnipatti Main Road, Kalligudi.')} /></label>
+            <label>Opening hours<input name="opening_hours" defaultValue={String(data.opening_hours ?? '9:00 AM – 7:00 PM')} /></label>
             <label>Maps URL<input name="maps_url" defaultValue={String(data.maps_url ?? '')} /></label>
             <label>Installation policy<input name="installation_policy" defaultValue={String(data.installation_policy ?? 'Customer scope')} /></label>
             <label>Logo URL<input name="logo_url" defaultValue={String(data.logo_url ?? '')} /></label>
-            <label className="wide">Warranty policy<textarea name="warranty_policy" rows={2} defaultValue={String(data.warranty_policy ?? '')} /></label>
+            <label className="wide">Warranty policy<textarea name="warranty_policy" rows={2} defaultValue={String(data.warranty_policy ?? '5 to 20 years depending on the selected brand and product.')} /></label>
             <label className="wide">Owner confirmation status<input name="owner_confirmation_status" defaultValue={String(data.owner_confirmation_status ?? 'Pending confirmation')} /></label>
           </div></section>
 

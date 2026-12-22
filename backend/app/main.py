@@ -1908,13 +1908,15 @@ def get_business_settings(
     if row is None:
         return {
             "shop_name": "OMKARA STEEL ROOFING",
-            "owner_name": "Marimuthu",
-            "contact_number": "Pending confirmation",
+            "owner_name": "P. Muthumari",
+            "contact_number": "6380805468",
             "whatsapp_number": "8270479749",
-            "address": "121/2A, Unnipatti Main Road, Kalligudi",
-            "opening_hours": "9:00 AM to 7:00 PM",
-            "delivery_information": "Coverage pending confirmation",
+            "address": "121/2A, Unnipatti Main Road, Kalligudi.",
+            "opening_hours": "9:00 AM – 7:00 PM",
+            "delivery_information": "Delivery availability should be confirmed based on the customer's location.",
             "payment_information": "Pending confirmation",
+            "installation_policy": "Customer scope",
+            "warranty_policy": "5 to 20 years depending on the selected brand and product.",
             "tax_enabled": False,
             "tax_rate_percent": 0,
             "tax_label": "GST",
@@ -2193,7 +2195,7 @@ async def ai_chat(
         if biz:
             verified_facts.append(
                 f"Business: {biz['shop_name']}, Address: {biz['address']}, "
-                f"Hours: {biz['opening_hours'] or '9:00 AM to 7:00 PM'}, "
+                f"Hours: {biz['opening_hours'] or '9:00 AM – 7:00 PM'}, "
                 f"WhatsApp: {biz['whatsapp_number'] or '8270479749'}, "
                 f"Delivery info: {biz['delivery_information'] or 'Confirm with shop'}, "
                 f"COD enabled: {bool(biz['cod_enabled'])}."

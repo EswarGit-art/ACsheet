@@ -42,7 +42,7 @@ def send_order_confirmation_email(
         f"Payment Method: {payment_method.upper()}\n"
         f"Payment Status: {payment_status}\n"
         f"Order Status: {order_status}\n\n"
-        f"Store Address: 121/2A, Unnipatti Main Road, Kalligudi\n"
+        f"Store Address: 121/2A, Unnipatti Main Road, Kalligudi.\n"
         f"WhatsApp Support: +91 8270479749\n"
     )
 
