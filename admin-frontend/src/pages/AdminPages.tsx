@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import AdminShell from '../components/AdminShell'
-import { adminApi, changeAdminPassword, resolveAssetUrl } from '../services/api'
+import { adminApi, changeAdminPassword, resolveAssetUrl, verifyAdminSession, type ApiError } from '../services/api'
 
 const ORDER_STATUS_OPTIONS = [
   ['pending_confirmation', 'Pending Confirmation'],
@@ -170,7 +170,91 @@ export function DashboardPage() {
           </div>
         </>
       )}
+      <OwnerSchemaDiagnostic />
     </AdminShell>
+  )
+}
+
+function OwnerSchemaDiagnostic() {
+  const [isOwner, setIsOwner] = useState(false)
+  const [checkingOwner, setCheckingOwner] = useState(true)
+  const [loading, setLoading] = useState(false)
+  const [result, setResult] = useState<Awaited<ReturnType<typeof adminApi.schemaDiagnostic>> | null>(null)
+  const [error, setError] = useState<ApiError | null>(null)
+
+  useEffect(() => {
+    let active = true
+    verifyAdminSession()
+      .then((session) => {
+        if (active) setIsOwner(session.profile?.role === 'owner')
+      })
+      .catch(() => {
+        if (active) setIsOwner(false)
+      })
+      .finally(() => {
+        if (active) setCheckingOwner(false)
+      })
+    return () => { active = false }
+  }, [])
+
+  if (checkingOwner || !isOwner) return null
+
+  const runDiagnostic = async () => {
+    setLoading(true)
+    setResult(null)
+    setError(null)
+    try {
+      setResult(await adminApi.schemaDiagnostic())
+    } catch (issue) {
+      const apiIssue: ApiError = issue instanceof Error ? issue : new Error('Diagnostic request failed.')
+      setError(apiIssue)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const errorMessage = error?.status === 401
+    ? 'Authentication failed or the session expired. Sign in again, then retry.'
+    : error?.status === 403
+      ? 'Access denied. This diagnostic action is available to the owner account only.'
+      : error?.status === 404
+        ? 'The diagnostic endpoint was not found. Confirm the backend deployment is current.'
+        : error?.status === 500
+          ? 'The backend encountered an internal error while inspecting schema.'
+          : error
+            ? 'The diagnostic request failed.'
+            : ''
+
+  return (
+    <section className="dashboard-panel" style={{ marginTop: 16 }}>
+      <header>
+        <div>
+          <p className="eyebrow">Temporary owner diagnostic</p>
+          <h2>Production schema check</h2>
+        </div>
+        <button className="secondary-button" type="button" onClick={runDiagnostic} disabled={loading}>
+          {loading ? 'Checking schema…' : 'Run schema diagnostic'}
+        </button>
+      </header>
+      <div style={{ padding: 20 }} aria-live="polite">
+        {error ? (
+          <>
+            <p className="form-error" role="alert">
+              {error.status ? `HTTP ${error.status}: ` : ''}{errorMessage}
+            </p>
+            <pre style={{ whiteSpace: 'pre-wrap', overflowX: 'auto', maxHeight: 420, background: '#171717', color: '#f6f2e9', padding: 16 }}>
+              {JSON.stringify(error.responseBody ?? { detail: error.message }, null, 2)}
+            </pre>
+          </>
+        ) : result ? (
+          <pre style={{ whiteSpace: 'pre-wrap', overflowX: 'auto', maxHeight: 520, background: '#171717', color: '#f6f2e9', padding: 16 }}>
+            {JSON.stringify(result, null, 2)}
+          </pre>
+        ) : (
+          <p>Run the read-only check to display column metadata and migration 013 status.</p>
+        )}
+      </div>
+    </section>
   )
 }
 

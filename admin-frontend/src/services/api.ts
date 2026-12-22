@@ -3,7 +3,12 @@ const API_BASE_URL = configuredApiBaseUrl || (import.meta.env.DEV ? 'http://127.
 const ACCESS_TOKEN_KEY = 'roofverse_admin_token'
 const REFRESH_TOKEN_KEY = 'roofverse_admin_refresh_token'
 
-export type ApiError = Error & { status?: number }
+export type ApiError = Error & { status?: number; responseBody?: unknown }
+
+export type SchemaDiagnostic = {
+  columns: Record<string, { present: boolean; data_type: string | null }>
+  migration_013: 'recorded' | 'not_recorded' | 'ledger_not_found' | 'ledger_unrecognized'
+}
 
 export function getAdminApiUrl(path: string): string {
   if (!API_BASE_URL) {
@@ -98,6 +103,7 @@ async function request(path: string, options: RequestInit = {}) {
     const body = await response.json().catch(() => null)
     const error = new Error(body?.detail ?? `Request failed with status ${response.status}`) as ApiError
     error.status = response.status
+    error.responseBody = body
     throw error
   }
   return response.json()
@@ -143,6 +149,7 @@ export async function logoutAdmin() {
 
 export const adminApi = {
   dashboard: () => request('/api/admin/dashboard'),
+  schemaDiagnostic: () => request('/api/admin/diagnostics/schema') as Promise<SchemaDiagnostic>,
   categories: () => request('/api/admin/categories'),
   createCategory: (payload: unknown) => request('/api/admin/categories', { method: 'POST', body: JSON.stringify(payload) }),
   updateCategory: (id: string, payload: unknown) => request(`/api/admin/categories/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
