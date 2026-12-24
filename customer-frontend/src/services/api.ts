@@ -196,7 +196,7 @@ export type OrderSummary = {
   status: string
   status_label: string
   payment_status: string
-  payment_method: string
+  payment_method: string | null
   delivery_method: string
   customer_name?: string | null
   customer_email?: string | null

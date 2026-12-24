@@ -1,3 +1,4 @@
+import logging
 import os
 import uuid
 from pathlib import Path
@@ -8,7 +9,12 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from app.core.runtime import get_admin_profile, get_settings, require_configured_engine
+from app.core.runtime import (
+    get_admin_profile,
+    get_settings,
+    require_configured_engine,
+    supabase_admin_headers,
+)
 from app.core.validation import (
     ORDER_STATUS_LABELS,
     VALID_ORDER_STATUSES,
@@ -17,6 +23,7 @@ from app.core.validation import (
 )
 
 router = APIRouter(tags=["admin-ecommerce"])
+logger = logging.getLogger(__name__)
 
 ALLOWED_IMAGE_TYPES = {
     "image/jpeg": ".jpg",
@@ -68,8 +75,10 @@ async def upload_product_image(
     filename = f"{uuid.uuid4().hex}{ext}"
     settings = get_settings()
     bucket = getattr(settings, "supabase_storage_bucket", "product-images").strip() or "product-images"
+    has_storage_url = bool(settings.supabase_url)
+    has_storage_key = bool(settings.supabase_service_role_key)
 
-    if settings.supabase_url and settings.supabase_service_role_key:
+    if has_storage_url and has_storage_key:
         base_url = settings.supabase_url.rstrip("/")
         object_path = f"products/{filename}"
         upload_url = f"{base_url}/storage/v1/object/{bucket}/{object_path}"
@@ -77,19 +86,45 @@ async def upload_product_image(
             async with httpx.AsyncClient(timeout=20) as client:
                 response = await client.post(
                     upload_url,
-                    headers={
-                        "apikey": settings.supabase_service_role_key,
-                        "Authorization": f"Bearer {settings.supabase_service_role_key}",
-                        "Content-Type": content_type,
-                        "x-upsert": "true",
-                    },
+                    headers=supabase_admin_headers(
+                        settings.supabase_service_role_key,
+                        content_type,
+                    ),
                     content=data,
                 )
-            if response.status_code in {200, 201}:
-                public_url = f"{base_url}/storage/v1/object/public/{bucket}/{object_path}"
-                return {"url": public_url, "storage_mode": "supabase_storage"}
-        except httpx.RequestError:
-            pass
+        except httpx.TimeoutException:
+            logger.warning("Product image storage upload failed: reason=timeout")
+            raise HTTPException(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                detail="Image storage timed out. Please try again.",
+            )
+        except httpx.RequestError as exc:
+            logger.warning(
+                "Product image storage upload failed: reason=transport_error exception_type=%s",
+                type(exc).__name__,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Image storage could not save the upload.",
+            )
+        if response.status_code not in {200, 201}:
+            logger.warning(
+                "Product image storage upload failed: reason=provider_rejected status=%s",
+                response.status_code,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Image storage could not save the upload.",
+            )
+
+        public_url = f"{base_url}/storage/v1/object/public/{bucket}/{object_path}"
+        return {"url": public_url, "storage_mode": "supabase_storage"}
+
+    if has_storage_url or has_storage_key or settings.app_env.strip().lower() != "development":
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Product image storage is not configured.",
+        )
 
     LOCAL_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     target_path = LOCAL_UPLOAD_DIR / filename

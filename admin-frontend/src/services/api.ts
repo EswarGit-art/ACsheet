@@ -6,8 +6,10 @@ const REFRESH_TOKEN_KEY = 'roofverse_admin_refresh_token'
 export type ApiError = Error & { status?: number; responseBody?: unknown }
 
 export type SchemaDiagnostic = {
+  tables: Record<string, boolean>
   columns: Record<string, { present: boolean; data_type: string | null }>
   migration_013: 'recorded' | 'not_recorded' | 'ledger_not_found' | 'ledger_unrecognized'
+  missing_migrations: string[]
 }
 
 export function getAdminApiUrl(path: string): string {

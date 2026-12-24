@@ -6,7 +6,7 @@ import { resolveAssetUrl } from '../services/api'
 
 export function CartPage() {
   const navigate = useNavigate()
-  const { cart, cartLoading, updateCartQuantity, removeCartItem, setBuyNowSelection, refreshCart, showToast } = useStore()
+  const { cart, cartLoading, cartValidationError, updateCartQuantity, removeCartItem, setBuyNowSelection, refreshCart, showToast } = useStore()
 
   useEffect(() => {
     if (cart.items.length > 0) {
@@ -25,7 +25,7 @@ export function CartPage() {
       <PageHeading
         eyebrow="Shopping cart"
         title={`Your Cart (${cart.item_count})`}
-        text="Review quantities and verified unit prices. No account or sign-in is required to check out."
+        text="Review your quantities. Prices and stock are confirmed with the backend during cart review and checkout."
       />
 
       {cart.warnings.length > 0 ? (
@@ -33,6 +33,7 @@ export function CartPage() {
           {cart.warnings.map((w, idx) => <div key={idx}>{w}</div>)}
         </div>
       ) : null}
+      {cartValidationError ? <div className="alert-banner" role="alert">{cartValidationError}</div> : null}
 
       {cartLoading ? (
         <div className="loading-panel">Synchronizing cart with verified inventory...</div>
@@ -139,7 +140,7 @@ export function CartPage() {
             <button
               type="button"
               className="primary-action full-width"
-              disabled={cart.items.some((i) => !i.can_checkout)}
+              disabled={cartLoading || Boolean(cartValidationError) || cart.items.some((i) => !i.can_checkout)}
               onClick={handleCheckout}
             >
               Proceed to Checkout

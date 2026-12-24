@@ -121,6 +121,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [business, setBusiness] = useState<PublicBusinessInfo | null>(null)
   const [cart, setCart] = useState<CartState>(() => buildGuestCartState(readGuestCart(), null))
   const [cartLoading, setCartLoading] = useState(false)
+  const [cartValidationError, setCartValidationError] = useState(() =>
+    readGuestCart().length > 0 ? 'Cart prices and stock have not been verified yet.' : '',
+  )
   const [buyNowSelection, setBuyNowSelection] = useState<BuyNowSelection | null>(null)
   const [recentOrders, setRecentOrders] = useState<RecentGuestOrder[]>(() => readRecentOrders())
   const [toast, setToast] = useState('')
@@ -144,6 +147,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const entries = readGuestCart()
     if (entries.length === 0) {
       setCart(buildGuestCartState([], business))
+      setCartValidationError('')
       return
     }
     setCartLoading(true)
@@ -155,8 +159,24 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           selected_options: e.selected_options,
         })),
       )
-      if (validated.items.length > 0) {
-        const syncedEntries: GuestCartEntry[] = validated.items.map((vi) => ({
+      const syncedEntries: GuestCartEntry[] = validated.items.map((vi) => ({
+        id: `${vi.product_id}:${optionSignature(vi.selected_options)}`,
+        product_id: vi.product_id,
+        quantity: vi.quantity,
+        selected_options: vi.selected_options,
+        product_name: vi.product_name,
+        slug: vi.slug,
+        brand: vi.brand,
+        image_url: vi.image_url,
+        unit: vi.unit,
+        unit_price: vi.unit_price ?? 0,
+        stock_quantity: vi.stock_quantity,
+        category_name: vi.category_name,
+      }))
+      writeGuestCart(syncedEntries)
+      const count = syncedEntries.reduce((acc, i) => acc + i.quantity, 0)
+      setCart({
+        items: validated.items.map((vi) => ({
           id: `${vi.product_id}:${optionSignature(vi.selected_options)}`,
           product_id: vi.product_id,
           quantity: vi.quantity,
@@ -166,48 +186,33 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           brand: vi.brand,
           image_url: vi.image_url,
           unit: vi.unit,
-          unit_price: vi.unit_price ?? 0,
+          unit_price: vi.unit_price,
+          line_total: vi.line_total,
           stock_quantity: vi.stock_quantity,
+          is_available: true,
+          is_purchasable: vi.is_purchasable,
+          can_checkout: vi.can_checkout,
+          issue: vi.issue,
           category_name: vi.category_name,
-        }))
-        writeGuestCart(syncedEntries)
-        const count = syncedEntries.reduce((acc, i) => acc + i.quantity, 0)
-        setCart({
-          items: validated.items.map((vi) => ({
-            id: `${vi.product_id}:${optionSignature(vi.selected_options)}`,
-            product_id: vi.product_id,
-            quantity: vi.quantity,
-            selected_options: vi.selected_options,
-            product_name: vi.product_name,
-            slug: vi.slug,
-            brand: vi.brand,
-            image_url: vi.image_url,
-            unit: vi.unit,
-            unit_price: vi.unit_price,
-            line_total: vi.line_total,
-            stock_quantity: vi.stock_quantity,
-            is_available: true,
-            is_purchasable: vi.is_purchasable,
-            can_checkout: vi.can_checkout,
-            issue: vi.issue,
-            category_name: vi.category_name,
-          })),
-          item_count: count,
-          subtotal: validated.subtotal,
-          tax_enabled: validated.tax_enabled,
-          tax_label: validated.tax_label,
-          tax_rate_percent: validated.tax_rate_percent,
-          tax_amount: validated.tax_amount,
-          delivery_enabled: Boolean(business?.delivery_enabled),
-          delivery_charge: null,
-          estimated_total: validated.estimated_total,
-          warnings: validated.warnings,
-        })
-      } else {
-        setCart(buildGuestCartState(entries, business))
-      }
-    } catch {
-      setCart(buildGuestCartState(entries, business))
+        })),
+        item_count: count,
+        subtotal: validated.subtotal,
+        tax_enabled: validated.tax_enabled,
+        tax_label: validated.tax_label,
+        tax_rate_percent: validated.tax_rate_percent,
+        tax_amount: validated.tax_amount,
+        delivery_enabled: Boolean(business?.delivery_enabled),
+        delivery_charge: null,
+        estimated_total: validated.estimated_total,
+        warnings: validated.warnings,
+      })
+      setCartValidationError('')
+    } catch (issue) {
+      setCartValidationError(
+        issue instanceof Error
+          ? `Cart prices and stock could not be verified. ${issue.message}`
+          : 'Cart prices and stock could not be verified. Please retry.',
+      )
     } finally {
       setCartLoading(false)
     }
@@ -281,6 +286,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const clearLocalCart = useCallback(() => {
     localStorage.removeItem(GUEST_CART_KEY)
     setCart(EMPTY_CART)
+    setCartValidationError('')
   }, [])
 
   return (
@@ -289,6 +295,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         business,
         cart,
         cartLoading,
+        cartValidationError,
         buyNowSelection,
         setBuyNowSelection,
         recentOrders,

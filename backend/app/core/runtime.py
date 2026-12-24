@@ -5,6 +5,19 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 
+def supabase_admin_headers(
+    service_key: str,
+    content_type: str = "application/json",
+) -> dict[str, str]:
+    headers = {
+        "apikey": service_key,
+        "Content-Type": content_type,
+    }
+    if not service_key.startswith("sb_secret_"):
+        headers["Authorization"] = f"Bearer {service_key}"
+    return headers
+
+
 def get_main():
     import app.main as main_module
     return main_module

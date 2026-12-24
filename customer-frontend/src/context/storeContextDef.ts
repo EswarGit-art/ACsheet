@@ -20,6 +20,7 @@ export type StoreContextValue = {
   business: PublicBusinessInfo | null
   cart: CartState
   cartLoading: boolean
+  cartValidationError: string
   buyNowSelection: BuyNowSelection | null
   setBuyNowSelection: (item: BuyNowSelection | null) => void
   recentOrders: RecentGuestOrder[]

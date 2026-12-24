@@ -1,12 +1,20 @@
+import asyncio
 import hashlib
 import hmac
+import io
 import json
+import tempfile
 import unittest
 from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from starlette.datastructures import Headers, UploadFile
 
+from app.api.admin_ecommerce_routes import upload_product_image
 from app.core.validation import (
     can_customer_cancel,
     canonical_options,
@@ -64,6 +72,27 @@ class FakeEngine:
         return FakeConnection(self._handler)
 
 
+class FakeStorageResponse:
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+
+
+class FakeStorageClient:
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+        self.request_headers = None
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_value, traceback):
+        return None
+
+    async def post(self, url, headers, content):
+        self.request_headers = headers
+        return FakeStorageResponse(self.status_code)
+
+
 class EcommerceBackendTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -76,6 +105,86 @@ class EcommerceBackendTests(unittest.TestCase):
             normalize_indian_phone("1234567890")
         with self.assertRaises(ValueError):
             normalize_indian_phone("98765")
+
+    def test_storage_rejection_does_not_report_local_upload_success(self) -> None:
+        storage_settings = SimpleNamespace(
+            supabase_url="https://project.supabase.co",
+            supabase_service_role_key="sb_secret_private-test-key",
+            supabase_storage_bucket="product-images",
+            app_env="production",
+        )
+        storage_client = FakeStorageClient(403)
+        upload = UploadFile(
+            filename="roofing.png",
+            file=io.BytesIO(b"image-bytes"),
+            headers=Headers({"content-type": "image/png"}),
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            local_upload_dir = Path(temp_dir) / "products"
+            with (
+                patch("app.api.admin_ecommerce_routes.get_settings", return_value=storage_settings),
+                patch("app.api.admin_ecommerce_routes.LOCAL_UPLOAD_DIR", local_upload_dir),
+                patch("app.api.admin_ecommerce_routes.httpx.AsyncClient", return_value=storage_client),
+                self.assertLogs("app.api.admin_ecommerce_routes", level="WARNING"),
+            ):
+                with self.assertRaises(HTTPException) as raised:
+                    asyncio.run(upload_product_image(upload, {}))
+
+            self.assertEqual(raised.exception.status_code, 502)
+            self.assertFalse(local_upload_dir.exists())
+            self.assertEqual(storage_client.request_headers["apikey"], storage_settings.supabase_service_role_key)
+            self.assertNotIn("Authorization", storage_client.request_headers)
+            self.assertNotIn("x-upsert", storage_client.request_headers)
+
+    def test_local_image_fallback_is_limited_to_development(self) -> None:
+        storage_settings = SimpleNamespace(
+            supabase_url="",
+            supabase_service_role_key="",
+            supabase_storage_bucket="product-images",
+            app_env="production",
+        )
+        upload = UploadFile(
+            filename="roofing.png",
+            file=io.BytesIO(b"image-bytes"),
+            headers=Headers({"content-type": "image/png"}),
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            local_upload_dir = Path(temp_dir) / "products"
+            with (
+                patch("app.api.admin_ecommerce_routes.get_settings", return_value=storage_settings),
+                patch("app.api.admin_ecommerce_routes.LOCAL_UPLOAD_DIR", local_upload_dir),
+            ):
+                with self.assertRaises(HTTPException) as raised:
+                    asyncio.run(upload_product_image(upload, {}))
+
+            self.assertEqual(raised.exception.status_code, 503)
+            self.assertFalse(local_upload_dir.exists())
+
+    def test_local_image_upload_remains_available_in_development(self) -> None:
+        storage_settings = SimpleNamespace(
+            supabase_url="",
+            supabase_service_role_key="",
+            supabase_storage_bucket="product-images",
+            app_env="development",
+        )
+        upload = UploadFile(
+            filename="roofing.png",
+            file=io.BytesIO(b"image-bytes"),
+            headers=Headers({"content-type": "image/png"}),
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            local_upload_dir = Path(temp_dir) / "products"
+            with (
+                patch("app.api.admin_ecommerce_routes.get_settings", return_value=storage_settings),
+                patch("app.api.admin_ecommerce_routes.LOCAL_UPLOAD_DIR", local_upload_dir),
+            ):
+                result = asyncio.run(upload_product_image(upload, {}))
+
+            self.assertEqual(result["storage_mode"], "local_backend")
+            self.assertTrue((local_upload_dir / Path(result["url"]).name).is_file())
 
     def test_indian_pin_validation(self) -> None:
         self.assertEqual(normalize_pin_code("625701"), "625701")
@@ -185,17 +294,12 @@ class EcommerceBackendTests(unittest.TestCase):
             resp = self.client.request(method, path, json={})
             self.assertEqual(resp.status_code, 401, f"{method} {path} should require admin auth")
 
-    def test_checkout_config_and_public_business_info_safe_defaults(self) -> None:
-        with patch("app.api.checkout_routes.get_engine", return_value=None):
+    def test_checkout_config_and_public_business_info_require_database(self) -> None:
+        with patch("app.main.engine", None):
             pub = self.client.get("/api/business/public")
-        self.assertEqual(pub.status_code, 200)
-        self.assertEqual(pub.json()["shop_name"], "OMKARA STEEL ROOFING")
-        self.assertFalse(pub.json()["razorpay_configured"])
-
-        with patch("app.api.checkout_routes.get_engine", return_value=None):
             cfg = self.client.get("/api/checkout/config")
-        self.assertEqual(cfg.status_code, 200)
-        self.assertFalse(cfg.json()["razorpay_configured"])
+        self.assertEqual(pub.status_code, 503)
+        self.assertEqual(cfg.status_code, 503)
 
     def test_razorpay_webhook_rejects_invalid_signature(self) -> None:
         payload = json.dumps({"event": "payment.captured"}).encode("utf-8")
@@ -253,13 +357,11 @@ class EcommerceBackendTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 422)
         self.assertIn("verified payment gateway transaction", resp.json()["detail"])
 
-    def test_paginated_products_without_db_returns_safe_empty(self) -> None:
+    def test_paginated_products_without_db_reports_database_unavailable(self) -> None:
         with patch("app.main.engine", None):
             resp = self.client.get("/api/products?paginated=true&page=1&page_size=12")
-        self.assertEqual(resp.status_code, 200)
-        body = resp.json()
-        self.assertEqual(body["items"], [])
-        self.assertEqual(body["total"], 0)
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(resp.json()["detail"], "Database integration pending.")
 
 
 if __name__ == "__main__":

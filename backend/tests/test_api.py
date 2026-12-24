@@ -265,14 +265,21 @@ class RoofverseApiTests(unittest.TestCase):
         serialized = str(body)
         self.assertNotIn("SUPABASE_SERVICE_ROLE_KEY=", serialized)
 
-    def test_public_catalog_pending_state(self) -> None:
+    def test_database_backed_public_features_report_missing_database(self) -> None:
         with patch("app.main.engine", None):
             categories = self.client.get("/api/categories")
             products = self.client.get("/api/products")
-        self.assertEqual(categories.status_code, 200)
-        self.assertEqual(categories.json(), [])
-        self.assertEqual(products.status_code, 200)
-        self.assertEqual(products.json(), [])
+            business = self.client.get("/api/business/public")
+            checkout_config = self.client.get("/api/checkout/config")
+            cart_validation = self.client.post(
+                "/api/guest/cart/validate",
+                json={"items": []},
+            )
+
+        for response in (categories, products, business, checkout_config, cart_validation):
+            with self.subTest(path=response.request.url.path):
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(response.json()["detail"], "Database integration pending.")
 
     def test_customer_enquiry_is_saved_with_product_details(self) -> None:
         captured: dict[str, object] = {}
@@ -533,16 +540,25 @@ class RoofverseApiTests(unittest.TestCase):
     def test_schema_diagnostic_returns_column_types_and_recorded_migration(self) -> None:
         expected_columns = {
             "categories.display_order": ("integer", True),
+            "brands.id": ("uuid", True),
+            "enquiries.id": ("uuid", True),
             "products.sku": ("text", True),
             "products.unit": ("text", True),
             "products.is_purchasable": ("boolean", True),
             "products.low_stock_threshold": ("integer", True),
             "products.variants": ("jsonb", True),
+            "orders.payment_method": ("text", True),
+            "orders.delivery_method": ("text", True),
+            "orders.guest_access_token_hash": ("text", True),
+            "orders.expected_delivery_date": ("date", True),
+            "orders.delivery_info": ("text", True),
+            "business_settings.pay_at_shop_enabled": ("boolean", True),
         }
         column_rows = [
             {
                 "table_name": key.split(".", 1)[0],
                 "column_name": key.split(".", 1)[1],
+                "table_present": True,
                 "present": present,
                 "data_type": data_type,
             }
@@ -566,11 +582,20 @@ class RoofverseApiTests(unittest.TestCase):
         self.assertEqual(
             response.json(),
             {
+                "tables": {
+                    "categories": True,
+                    "brands": True,
+                    "enquiries": True,
+                    "products": True,
+                    "orders": True,
+                    "business_settings": True,
+                },
                 "columns": {
                     key: {"present": present, "data_type": data_type}
                     for key, (data_type, present) in expected_columns.items()
                 },
                 "migration_013": "recorded",
+                "missing_migrations": [],
             },
         )
         self.assertTrue(database.connection.statements)
@@ -588,16 +613,25 @@ class RoofverseApiTests(unittest.TestCase):
             {
                 "table_name": table_name,
                 "column_name": column_name,
+                "table_present": True,
                 "present": False,
                 "data_type": None,
             }
             for table_name, column_name in (
                 ("categories", "display_order"),
+                ("brands", "id"),
+                ("enquiries", "id"),
                 ("products", "sku"),
                 ("products", "unit"),
                 ("products", "is_purchasable"),
                 ("products", "low_stock_threshold"),
                 ("products", "variants"),
+                ("orders", "payment_method"),
+                ("orders", "delivery_method"),
+                ("orders", "guest_access_token_hash"),
+                ("orders", "expected_delivery_date"),
+                ("orders", "delivery_info"),
+                ("business_settings", "pay_at_shop_enabled"),
             )
         ]
         database = FakeSchemaDiagnosticEngine(
@@ -621,6 +655,7 @@ class RoofverseApiTests(unittest.TestCase):
             )
         )
         self.assertEqual(response.json()["migration_013"], "ledger_not_found")
+        self.assertEqual(response.json()["missing_migrations"], ["012", "013", "014", "015"])
         self.assertEqual(len(database.connection.statements), 2)
 
     def test_schema_diagnostic_reports_unrecognized_and_unrecorded_ledgers(self) -> None:
@@ -628,16 +663,25 @@ class RoofverseApiTests(unittest.TestCase):
             {
                 "table_name": table_name,
                 "column_name": column_name,
+                "table_present": True,
                 "present": False,
                 "data_type": None,
             }
             for table_name, column_name in (
                 ("categories", "display_order"),
+                ("brands", "id"),
+                ("enquiries", "id"),
                 ("products", "sku"),
                 ("products", "unit"),
                 ("products", "is_purchasable"),
                 ("products", "low_stock_threshold"),
                 ("products", "variants"),
+                ("orders", "payment_method"),
+                ("orders", "delivery_method"),
+                ("orders", "guest_access_token_hash"),
+                ("orders", "expected_delivery_date"),
+                ("orders", "delivery_info"),
+                ("business_settings", "pay_at_shop_enabled"),
             )
         ]
         cases = (
@@ -672,7 +716,7 @@ class RoofverseApiTests(unittest.TestCase):
 
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json()["migration_013"], expected_status)
-                self.assertEqual(len(response.json()["columns"]), 6)
+                self.assertEqual(len(response.json()["columns"]), 14)
                 self.assertEqual(
                     len(database.connection.statements),
                     expected_query_count,

@@ -62,7 +62,7 @@ function OrderDetailsCard({
           <p className="eyebrow">Order #{order.order_number}</p>
           <h2>{order.status_label}</h2>
           <p className="pending-note">
-            Placed on {new Date(order.created_at).toLocaleString()} · Payment: <strong>{order.payment_status}</strong> ({order.payment_method.toUpperCase()})
+            Placed on {new Date(order.created_at).toLocaleString()} · Payment: <strong>{order.payment_status}</strong> ({order.payment_method?.toUpperCase() ?? 'NOT RECORDED'})
           </p>
         </div>
         {order.can_cancel ? (

@@ -23,6 +23,7 @@ from typing import Any
 from decimal import Decimal
 from pydantic import BaseModel, Field, field_validator
 from psycopg import errors as psycopg_errors
+from app.core.runtime import supabase_admin_headers
 from app.services.notifications import send_customer_enquiry_email
 
 
@@ -72,13 +73,7 @@ def _supabase_service_key_format(service_key: str) -> str:
 
 
 def _supabase_admin_headers(service_key: str) -> dict[str, str]:
-    headers = {
-        "apikey": service_key,
-        "Content-Type": "application/json",
-    }
-    if not service_key.startswith("sb_secret_"):
-        headers["Authorization"] = f"Bearer {service_key}"
-    return headers
+    return supabase_admin_headers(service_key)
 
 
 def _safe_supabase_error(response: httpx.Response, sensitive_values: tuple[str, ...]) -> tuple[str, str]:
@@ -1033,9 +1028,11 @@ async def auth_me(
 
 @app.get("/api/categories")
 def list_public_categories(db: Engine | None = Depends(optional_database)) -> list[dict[str, Any]]:
-    if engine is None:
-        return []
-    assert db is not None
+    if db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database integration pending.",
+        )
     with db.connect() as connection:
         rows = connection.execute(
             text(
@@ -1065,11 +1062,11 @@ def list_public_products(
 ) -> Any:
     from app.core.validation import expand_category_slugs
 
-    if engine is None:
-        if paginated:
-            return {"items": [], "total": 0, "page": 1, "page_size": page_size, "total_pages": 0}
-        return []
-    assert db is not None
+    if db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database integration pending.",
+        )
     order_clause = "p.product_name asc"
     if sort == "price_asc":
         order_clause = "p.price asc nulls last, p.product_name asc"
@@ -1269,15 +1266,24 @@ def admin_schema_diagnostic(
                 with requested(table_name, column_name) as (
                     values
                         ('categories', 'display_order'),
+                        ('brands', 'id'),
+                        ('enquiries', 'id'),
                         ('products', 'sku'),
                         ('products', 'unit'),
                         ('products', 'is_purchasable'),
                         ('products', 'low_stock_threshold'),
-                        ('products', 'variants')
+                        ('products', 'variants'),
+                        ('orders', 'payment_method'),
+                        ('orders', 'delivery_method'),
+                        ('orders', 'guest_access_token_hash'),
+                        ('orders', 'expected_delivery_date'),
+                        ('orders', 'delivery_info'),
+                        ('business_settings', 'pay_at_shop_enabled')
                 )
                 select
                     requested.table_name,
                     requested.column_name,
+                    (relation.oid is not null) as table_present,
                     (attribute.attname is not null) as present,
                     case
                         when attribute.attname is null then null
@@ -1387,7 +1393,39 @@ def admin_schema_diagnostic(
         }
         for row in column_rows
     }
-    return {"columns": columns, "migration_013": migration_status}
+    tables = {
+        row["table_name"]: bool(row["table_present"])
+        for row in column_rows
+    }
+    migration_requirements = {
+        "012": ("brands.id", "enquiries.id"),
+        "013": (
+            "products.sku",
+            "products.unit",
+            "products.is_purchasable",
+            "products.low_stock_threshold",
+            "products.variants",
+            "orders.payment_method",
+            "orders.delivery_method",
+        ),
+        "014": ("orders.guest_access_token_hash",),
+        "015": (
+            "orders.expected_delivery_date",
+            "orders.delivery_info",
+            "business_settings.pay_at_shop_enabled",
+        ),
+    }
+    missing_migrations = [
+        migration
+        for migration, required_columns in migration_requirements.items()
+        if any(not columns[key]["present"] for key in required_columns)
+    ]
+    return {
+        "tables": tables,
+        "columns": columns,
+        "migration_013": migration_status,
+        "missing_migrations": missing_migrations,
+    }
 
 
 class BrandPayload(BaseModel):

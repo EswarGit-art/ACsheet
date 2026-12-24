@@ -7,14 +7,15 @@ from decimal import Decimal
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi import Request
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from sqlalchemy.engine import Engine
 
 from app.core.runtime import (
-    get_engine,
     get_settings,
+    optional_database,
     require_configured_engine,
 )
 from app.core.validation import (
@@ -29,7 +30,6 @@ from app.core.validation import (
 )
 from app.services.notifications import send_order_confirmation_email
 from app.services.pricing import (
-    DEFAULT_BUSINESS_CONFIG,
     build_delivery_options,
     build_payment_options,
     compute_order_totals,
@@ -113,16 +113,16 @@ class CancelOrderPayload(BaseModel):
 
 
 @router.get("/api/business/public")
-def get_public_business_info() -> dict[str, Any]:
-    db = get_engine()
+def get_public_business_info(
+    db: Engine | None = Depends(optional_database),
+) -> dict[str, Any]:
     if db is None:
-        config = dict(DEFAULT_BUSINESS_CONFIG)
-    else:
-        try:
-            with db.connect() as connection:
-                config = load_business_config(connection)
-        except Exception:
-            config = dict(DEFAULT_BUSINESS_CONFIG)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database integration pending.",
+        )
+    with db.connect() as connection:
+        config = load_business_config(connection)
     return {
         "shop_name": config.get("shop_name"),
         "owner_name": config.get("owner_name"),
@@ -152,13 +152,15 @@ def get_checkout_config(
     pin_code: str | None = None,
     delivery_method: str | None = None,
     subtotal: float = 0.0,
+    db: Engine | None = Depends(optional_database),
 ) -> dict[str, Any]:
-    db = get_engine()
     if db is None:
-        config = dict(DEFAULT_BUSINESS_CONFIG)
-    else:
-        with db.connect() as connection:
-            config = load_business_config(connection)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database integration pending.",
+        )
+    with db.connect() as connection:
+        config = load_business_config(connection)
 
     delivery_options = build_delivery_options(config, pin_code)
     payment_options = build_payment_options(
@@ -186,11 +188,16 @@ def get_checkout_config(
 
 
 @router.post("/api/guest/cart/validate")
-def validate_guest_cart(payload: GuestCartValidatePayload) -> dict[str, Any]:
+def validate_guest_cart(
+    payload: GuestCartValidatePayload,
+    db: Engine | None = Depends(optional_database),
+) -> dict[str, Any]:
     """Revalidates guest cart items against live product availability, prices, and stock."""
-    db = get_engine()
     if db is None:
-        return {"items": [], "warnings": ["Database is currently unavailable."], "subtotal": 0.0, "tax_amount": 0.0, "estimated_total": 0.0}
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database integration pending.",
+        )
 
     with db.connect() as connection:
         config = load_business_config(connection)

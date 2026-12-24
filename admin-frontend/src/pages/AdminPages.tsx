@@ -98,7 +98,7 @@ type DashboardData = {
     status: string
     status_label?: string
     payment_status: string
-    payment_method?: string
+    payment_method?: string | null
     created_at: string
   }>
   source: string
@@ -251,7 +251,7 @@ function OwnerSchemaDiagnostic() {
             {JSON.stringify(result, null, 2)}
           </pre>
         ) : (
-          <p>Run the read-only check to display column metadata and migration 013 status.</p>
+          <p>Run this read-only check for the catalog, orders, enquiries, and checkout schema. Apply only migrations reported missing after reviewing the live database state.</p>
         )}
       </div>
     </section>
@@ -625,7 +625,7 @@ type Customer = { id: string; full_name: string; phone?: string; email?: string;
 type CustomerDetail = {
   customer: Customer
   addresses: Array<{ id: string; full_name: string; phone: string; house_building: string; street: string; area?: string; city: string; state: string; pin_code: string; is_default: boolean }>
-  orders: Array<{ id: string; order_number: string; order_date: string; total_amount: number; status: string; status_label?: string; payment_status: string; payment_method?: string }>
+  orders: Array<{ id: string; order_number: string; order_date: string; total_amount: number; status: string; status_label?: string; payment_status: string; payment_method?: string | null }>
 }
 
 export function CustomersPage() {
@@ -827,7 +827,7 @@ type Order = {
   status: string
   status_label?: string
   payment_status: string
-  payment_method?: string
+  payment_method?: string | null
   delivery_method?: string
   full_name: string
   phone: string
@@ -845,7 +845,7 @@ type OrderDetail = {
   status: string
   status_label: string
   payment_status: string
-  payment_method: string
+  payment_method: string | null
   delivery_method: string
   delivery_address_snapshot?: Record<string, string | boolean | null>
   customer_name: string
@@ -881,7 +881,7 @@ export function OrdersPage() {
                 <tr key={order.id}>
                   <td><strong>{order.order_number}</strong></td>
                   <td>{order.full_name}<div style={{ fontSize: 10 }}>{order.phone}</div></td>
-                  <td>{order.payment_method || 'cod'}</td>
+                  <td>{order.payment_method || 'Not recorded'}</td>
                   <td>₹{Number(order.total_amount).toLocaleString('en-IN')}</td>
                   <td>
                     <select className="table-select" value={order.status === 'pending' ? 'pending_confirmation' : order.status === 'completed' ? 'delivered' : order.status} onChange={async (event) => {
@@ -961,7 +961,7 @@ export function OrdersPage() {
             </div>
 
             <div>
-              <p className="eyebrow">Payments ({detail.payment_method})</p>
+              <p className="eyebrow">Payments ({detail.payment_method || 'Not recorded'})</p>
               {detail.payments.map((p) => (
                 <div key={p.id} style={{ border: '1px solid #ded8cd', padding: 10, marginTop: 6 }}>
                   <strong>{p.provider.toUpperCase()} / {p.payment_method}</strong> — Status: <span className="status-chip">{p.status}</span> — ₹{Number(p.amount).toLocaleString('en-IN')}
