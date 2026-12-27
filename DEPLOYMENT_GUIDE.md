@@ -29,6 +29,13 @@ Optional / Feature environment variables:
 - `SUPABASE_STORAGE_BUCKET=product-images`
 - `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` (only when Razorpay card/UPI checkout is activated)
 - `AI_PROVIDER`, `AI_API_KEY`, `AI_MODEL`, `AI_BASE_URL` (or `GROQ_API_KEY`, `GROQ_MODEL`)
+- Customer enquiry and order-confirmation email (configure in the Render Secret Store to enable notifications):
+  - `SMTP_HOST` — the SMTP host from your email provider
+  - `SMTP_PORT=587` — the backend connects with STARTTLS
+  - `SMTP_USER` and `SMTP_PASSWORD` — provider-approved SMTP credentials (use an app password if the provider requires one)
+  - `SMTP_FROM_EMAIL` — optional; defaults to `SMTP_USER`
+
+Without `SMTP_HOST`, `SMTP_USER`, and `SMTP_PASSWORD`, the API still records customer enquiries but returns an explicit notification failure; it does not queue or automatically retry the email. After adding or changing these Render secrets, restart/redeploy the backend and submit a new test enquiry to verify delivery. Do not put SMTP credentials in this repository, frontend settings, or chat messages.
 
 ## 3. Customer Frontend (Vercel Project 1)
 
