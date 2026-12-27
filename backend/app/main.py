@@ -1084,7 +1084,10 @@ def list_public_products(
     with db.connect() as connection:
         category_filter_sql = "true"
         if clean_category:
-            category_filter_sql = "(lower(c.slug) = any(:category_slugs) or c.id::text = :clean_category)"
+            category_filter_sql = (
+                "(lower(c.slug) = any(cast(:category_slugs as text[])) "
+                "or c.id::text = cast(:clean_category as text))"
+            )
 
         availability_sql = "true"
         if availability == "in_stock":
@@ -1095,9 +1098,17 @@ def list_public_products(
         where_sql = f"""
             where p.is_active = true
               and p.is_available = true
-              and (:search is null or p.product_name ilike '%' || :search || '%' or coalesce(p.brand, '') ilike '%' || :search || '%' or coalesce(c.name, '') ilike '%' || :search || '%')
+              and (
+                  cast(:search as text) is null
+                  or p.product_name ilike '%' || cast(:search as text) || '%'
+                  or coalesce(p.brand, '') ilike '%' || cast(:search as text) || '%'
+                  or coalesce(c.name, '') ilike '%' || cast(:search as text) || '%'
+              )
               and {category_filter_sql}
-              and (:brand is null or lower(p.brand) = lower(:brand))
+              and (
+                  cast(:brand as text) is null
+                  or lower(p.brand) = lower(cast(:brand as text))
+              )
               and {availability_sql}
         """
         params = {
@@ -1132,7 +1143,7 @@ def list_public_products(
                     left join public.categories c on c.id = p.category_id
                     {where_sql}
                     order by {order_clause}
-                    limit :limit offset :offset
+                    limit cast(:limit as bigint) offset cast(:offset as bigint)
                     """
                 ),
                 params,

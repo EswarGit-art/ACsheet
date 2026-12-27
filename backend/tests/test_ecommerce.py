@@ -12,6 +12,8 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from psycopg.errors import AmbiguousParameter
+from sqlalchemy.exc import ProgrammingError
 from starlette.datastructures import Headers, UploadFile
 
 from app.api.admin_ecommerce_routes import upload_product_image
@@ -362,6 +364,78 @@ class EcommerceBackendTests(unittest.TestCase):
             resp = self.client.get("/api/products?paginated=true&page=1&page_size=12")
         self.assertEqual(resp.status_code, 503)
         self.assertEqual(resp.json()["detail"], "Database integration pending.")
+
+    def test_public_products_types_optional_postgres_parameters(self) -> None:
+        class PostgreSQLParameterTypingConnection:
+            def __init__(self) -> None:
+                self.statements: list[str] = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return None
+
+            def execute(self, statement, params=None):
+                query = str(statement)
+                normalized_query = query.lower()
+                if ":search is null" in normalized_query or ":brand is null" in normalized_query:
+                    raise ProgrammingError(
+                        query,
+                        params,
+                        AmbiguousParameter("could not determine data type of parameter"),
+                    )
+
+                self.statements.append(query)
+                if "select count(*)" in normalized_query:
+                    return FakeResult(scalar=13)
+                return FakeResult(rows=[{"id": "product-1", "product_name": "Tata Profile"}])
+
+        class PostgreSQLParameterTypingEngine:
+            def __init__(self) -> None:
+                self.connection = PostgreSQLParameterTypingConnection()
+
+            def connect(self):
+                return self.connection
+
+        # Model PostgreSQL's reported SQLSTATE for the legacy, untyped IS NULL
+        # pattern so the regression fails if that pattern returns to the route.
+        legacy_connection = PostgreSQLParameterTypingConnection()
+        with self.assertRaises(ProgrammingError) as raised:
+            legacy_connection.execute("select :search is null", {"search": None})
+        self.assertEqual(raised.exception.orig.sqlstate, "42P08")
+
+        engine = PostgreSQLParameterTypingEngine()
+        with patch("app.main.engine", engine):
+            response = self.client.get(
+                "/api/products?paginated=true&page=2&page_size=5"
+                "&category=puf-roofing-panels"
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {
+                "items": [{"id": "product-1", "product_name": "Tata Profile"}],
+                "total": 13,
+                "page": 2,
+                "page_size": 5,
+                "total_pages": 3,
+            },
+        )
+        self.assertEqual(len(engine.connection.statements), 2)
+        count_query, products_query = (
+            statement.lower() for statement in engine.connection.statements
+        )
+        for query in (count_query, products_query):
+            self.assertIn("cast(:search as text) is null", query)
+            self.assertIn("lower(cast(:brand as text))", query)
+            self.assertIn("any(cast(:category_slugs as text[]))", query)
+            self.assertIn("cast(:clean_category as text)", query)
+        self.assertIn(
+            "limit cast(:limit as bigint) offset cast(:offset as bigint)",
+            products_query,
+        )
 
 
 if __name__ == "__main__":
