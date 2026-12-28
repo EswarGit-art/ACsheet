@@ -2210,7 +2210,7 @@ def create_public_quotation(
                     select id::text
                     from public.customers
                     where phone = :phone
-                       or (:email is not null and email = :email)
+                       or (CAST(:email AS text) IS NOT NULL and email = :email)
                     order by created_at
                     limit 1
                     """

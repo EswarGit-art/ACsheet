@@ -115,6 +115,62 @@ class FakeProductDetailEngine:
         return self.connection
 
 
+class FakePublicQuotationConnection:
+    def __init__(self, customer) -> None:
+        self.customer = customer
+        self.statements: list[tuple[str, dict]] = []
+        self.customer_lookup_query = ""
+        self.customer_lookup_params: dict = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return None
+
+    def execute(self, statement, params=None):
+        query = str(statement).lower()
+        params = params or {}
+        self.statements.append((query, params))
+
+        if "from public.customers" in query and query.lstrip().startswith("select"):
+            self.customer_lookup_query = query
+            self.customer_lookup_params = params
+            if ":email is not null" in query:
+                raise ProgrammingError(
+                    statement,
+                    params,
+                    AmbiguousParameter("could not determine data type of parameter"),
+                )
+            matches_phone = params["phone"] == self.customer["phone"]
+            matches_email = params["email"] is not None and params["email"] == self.customer["email"]
+            return FakeResult(rows=[{"id": self.customer["id"]}] if matches_phone or matches_email else [])
+        if "from public.products" in query and query.lstrip().startswith("select"):
+            return FakeResult(rows=[{
+                "id": params["product_id"],
+                "product_name": "Quotation test product",
+                "price": Decimal("100"),
+            }])
+        if "select to_char(timezone('utc', now())" in query:
+            return FakeResult(scalar="20261228")
+        if "insert into public.quotations" in query:
+            return FakeResult(rows=[{
+                "id": "00000000-0000-0000-0000-000000000020",
+                "quotation_number": params["quotation_number"],
+                "total_amount": params["total_amount"],
+                "status": "pending",
+            }])
+        return FakeResult()
+
+
+class FakePublicQuotationEngine:
+    def __init__(self, connection) -> None:
+        self.connection = connection
+
+    def begin(self):
+        return self.connection
+
+
 class FakeStorageResponse:
     def __init__(self, status_code: int) -> None:
         self.status_code = status_code
@@ -485,6 +541,67 @@ class EcommerceBackendTests(unittest.TestCase):
                 if "p.id <> cast(:product_id as uuid)" in query
             )
         )
+
+    def test_public_quotation_customer_lookup_types_nullable_email_and_preserves_matching(self) -> None:
+        product_id = "00000000-0000-0000-0000-000000000030"
+        customer = {
+            "id": "00000000-0000-0000-0000-000000000031",
+            "phone": "9876543210",
+            "email": "buyer@example.com",
+        }
+        legacy_query = """
+            select id::text
+            from public.customers
+            where phone = :phone
+               or (:email is not null and email = :email)
+            order by created_at
+            limit 1
+        """
+        corrected_fragment = "or (cast(:email as text) is not null and email = :email)"
+        cases = (
+            {
+                "name": "email omitted, existing customer matched by phone",
+                "phone": customer["phone"],
+                "email": None,
+            },
+            {
+                "name": "existing customer matched by email",
+                "phone": "9123456780",
+                "email": customer["email"],
+            },
+        )
+
+        for case in cases:
+            with self.subTest(case["name"]):
+                connection = FakePublicQuotationConnection(customer)
+                legacy_params = {"phone": case["phone"], "email": case["email"]}
+                with self.assertRaises(ProgrammingError) as raised:
+                    connection.execute(legacy_query, legacy_params)
+                self.assertEqual(raised.exception.orig.sqlstate, "42P08")
+
+                payload = {
+                    "full_name": "Quotation Customer",
+                    "phone": case["phone"],
+                    "email": case["email"],
+                    "items": [{"product_id": product_id, "quantity": 1}],
+                }
+                with patch("app.main.engine", FakePublicQuotationEngine(connection)):
+                    response = self.client.post("/api/quotations", json=payload)
+
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["status"], "pending")
+                self.assertIn("where phone = :phone", connection.customer_lookup_query)
+                self.assertIn(corrected_fragment, connection.customer_lookup_query)
+                self.assertIn("order by created_at", connection.customer_lookup_query)
+                self.assertIn("limit 1", connection.customer_lookup_query)
+                self.assertEqual(connection.customer_lookup_params["phone"], case["phone"])
+                self.assertEqual(connection.customer_lookup_params["email"], case["email"])
+                self.assertTrue(
+                    any(
+                        query.lstrip().startswith("update public.customers")
+                        for query, _ in connection.statements
+                    )
+                )
 
     def test_public_products_types_optional_postgres_parameters(self) -> None:
         class PostgreSQLParameterTypingConnection:
