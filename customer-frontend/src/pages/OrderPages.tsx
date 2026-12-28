@@ -157,6 +157,18 @@ function OrderDetailsCard({
               <div key={p.id} className="payment-record-box">
                 <div>Method: <strong>{p.provider.toUpperCase()} / {p.payment_method.toUpperCase()}</strong> · Status: <span className="status-chip">{p.status}</span></div>
                 <div>Amount: ₹{Number(p.amount).toLocaleString('en-IN')} {p.currency}</div>
+                {p.utr_reference ? <div>UTR / Transaction reference: <code>{p.utr_reference}</code></div> : null}
+                {order.payment_method === 'manual_upi' && p.manual_verification_status === 'pending' ? (
+                  <p className="pending-note" role="status">Payment is awaiting business verification. Your order will remain unpaid until verified.</p>
+                ) : null}
+                {order.payment_method === 'manual_upi' && p.manual_verification_status === 'verified' ? (
+                  <p className="success-text" role="status">
+                    Manual UPI payment verified{p.manual_reviewed_at ? ` on ${new Date(p.manual_reviewed_at).toLocaleString()}` : ''}.
+                  </p>
+                ) : null}
+                {order.payment_method === 'manual_upi' && p.manual_verification_status === 'rejected' ? (
+                  <p className="error-text" role="status">The submitted payment reference was rejected. Contact the business before making another payment.</p>
+                ) : null}
                 {p.gateway_payment_id ? <div>Gateway Reference: <code>{p.gateway_payment_id}</code></div> : null}
               </div>
             ))}

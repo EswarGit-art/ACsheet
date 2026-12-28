@@ -146,6 +146,11 @@ export type PaymentOption = {
   eligible: boolean
   status_label: string
   description: string
+  qr_image_url?: string
+  upi_id?: string
+  mobile?: string
+  receiver_name?: string
+  instructions?: string
 }
 
 export type CheckoutConfig = {
@@ -245,6 +250,9 @@ export type OrderDetail = OrderSummary & {
     amount: number
     currency: string
     status: string
+    utr_reference?: string | null
+    manual_verification_status?: 'not_applicable' | 'pending' | 'verified' | 'rejected'
+    manual_reviewed_at?: string | null
     refund_status: string
     refund_reference?: string | null
     collected_at?: string | null
@@ -637,6 +645,7 @@ export async function placeOrder(payload: {
   items: Array<{ product_id: string; quantity: number; selected_options: Record<string, string> }>
   delivery_method: string
   payment_method: string
+  utr_reference?: string | null
   notes?: string | null
   idempotency_key: string
 }): Promise<OrderSummary> {

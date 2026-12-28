@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import uuid
 from decimal import Decimal
@@ -11,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi import Request
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.engine import Engine
 
 from app.core.runtime import (
@@ -86,6 +88,7 @@ class PlaceGuestOrderPayload(BaseModel):
     items: list[CheckoutItemInput] = Field(min_length=1)
     delivery_method: str
     payment_method: str
+    utr_reference: str | None = Field(default=None, max_length=64)
     notes: str | None = Field(default=None, max_length=500)
     idempotency_key: str = Field(min_length=8, max_length=128)
 
@@ -460,6 +463,17 @@ def place_guest_order(payload: PlaceGuestOrderPayload) -> dict[str, Any]:
     if payload.payment_method not in VALID_PAYMENT_METHODS:
         raise HTTPException(status_code=422, detail="Unsupported payment method.")
 
+    utr_reference = (payload.utr_reference or "").strip() or None
+    if payload.payment_method == "manual_upi":
+        if (
+            utr_reference is None
+            or not 6 <= len(utr_reference) <= 64
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", utr_reference) is None
+        ):
+            raise HTTPException(status_code=422, detail="Enter a valid UTR or transaction reference for Manual UPI.")
+    elif utr_reference is not None:
+        raise HTTPException(status_code=422, detail="A UTR reference is only accepted for Manual UPI orders.")
+
     try:
         clean_phone = normalize_indian_phone(payload.customer.phone)
     except ValueError as exc:
@@ -701,7 +715,11 @@ def place_guest_order(payload: PlaceGuestOrderPayload) -> dict[str, Any]:
                     else (
                         "Order placed with Pay at Shop; payment pending at store pickup."
                         if payload.payment_method == "pay_at_shop"
-                        else "Order created; awaiting verified online payment."
+                        else (
+                            "Order placed with Manual UPI; payment reference awaiting business verification."
+                            if payload.payment_method == "manual_upi"
+                            else "Order created; awaiting verified online payment."
+                        )
                     )
                 ),
             },
@@ -710,7 +728,11 @@ def place_guest_order(payload: PlaceGuestOrderPayload) -> dict[str, Any]:
         provider = (
             "cod"
             if payload.payment_method == "cod"
-            else ("manual" if payload.payment_method == "pay_at_shop" else "razorpay")
+            else (
+                "manual"
+                if payload.payment_method in {"pay_at_shop", "manual_upi"}
+                else "razorpay"
+            )
         )
         method_short = (
             "cod"
@@ -718,29 +740,51 @@ def place_guest_order(payload: PlaceGuestOrderPayload) -> dict[str, Any]:
             else (
                 "pay_at_shop"
                 if payload.payment_method == "pay_at_shop"
-                else ("upi" if payload.payment_method == "razorpay_upi" else "card")
+                else (
+                    "upi"
+                    if payload.payment_method in {"manual_upi", "razorpay_upi"}
+                    else "card"
+                )
             )
         )
-        connection.execute(
-            text(
-                """
-                insert into public.payments (
-                    order_id, customer_id, provider, payment_method, amount, currency, status
-                )
-                values (
-                    cast(:oid as uuid), cast(:cid as uuid), :provider,
-                    :payment_method, :amount, 'INR', 'pending'
-                )
-                """
-            ),
-            {
-                "oid": order_row["id"],
-                "cid": customer_id,
-                "provider": provider,
-                "payment_method": method_short,
-                "amount": totals["total_amount"],
-            },
-        )
+        try:
+            connection.execute(
+                text(
+                    """
+                    insert into public.payments (
+                        order_id, customer_id, provider, payment_method, amount, currency, status,
+                        utr_reference, manual_verification_status
+                    )
+                    values (
+                        cast(:oid as uuid), cast(:cid as uuid), :provider,
+                        :payment_method, :amount, 'INR', 'pending',
+                        :utr_reference, :manual_verification_status
+                    )
+                    """
+                ),
+                {
+                    "oid": order_row["id"],
+                    "cid": customer_id,
+                    "provider": provider,
+                    "payment_method": method_short,
+                    "amount": totals["total_amount"],
+                    "utr_reference": utr_reference,
+                    "manual_verification_status": (
+                        "pending" if payload.payment_method == "manual_upi" else "not_applicable"
+                    ),
+                },
+            )
+        except IntegrityError as exc:
+            constraint_name = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+            if (
+                constraint_name == "payments_manual_utr_reference_unique_idx"
+                or "payments_manual_utr_reference_unique_idx" in str(exc.orig)
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="This UTR or transaction reference has already been submitted.",
+                ) from exc
+            raise
 
     email_result = send_order_confirmation_email(
         to_email=clean_email,
@@ -840,7 +884,9 @@ def _hydrate_guest_order(connection, order_dict: dict[str, Any]) -> dict[str, An
             """
             select id::text, provider, payment_method, gateway_order_id,
                    gateway_payment_id, amount, currency, status,
-                   refund_status, refund_reference, collected_at, created_at
+                   refund_status, refund_reference, collected_at,
+                   utr_reference, manual_verification_status, manual_reviewed_at,
+                   created_at
             from public.payments
             where order_id = cast(:oid as uuid)
             order by created_at desc

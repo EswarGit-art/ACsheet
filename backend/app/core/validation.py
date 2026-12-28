@@ -48,6 +48,7 @@ VALID_PAYMENT_METHODS: set[str] = {
     "razorpay_debit_card",
     "razorpay_credit_card",
     "razorpay_upi",
+    "manual_upi",
 }
 
 CATEGORY_SLUG_GROUPS: tuple[tuple[str, ...], ...] = (

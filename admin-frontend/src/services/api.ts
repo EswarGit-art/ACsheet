@@ -171,6 +171,11 @@ export const adminApi = {
     formData.append('file', file)
     return request('/api/admin/uploads/image', { method: 'POST', body: formData }) as Promise<{ url: string; storage_mode: string }>
   },
+  uploadPaymentQr: (file: File) => {
+    const formData = new FormData()
+    formData.append('file', file)
+    return request('/api/admin/uploads/payment-qr', { method: 'POST', body: formData }) as Promise<{ url: string; storage_mode: string }>
+  },
   productImages: (productId: string) => request(`/api/admin/products/${productId}/images`),
   addProductImage: (productId: string, payload: unknown) => request(`/api/admin/products/${productId}/images`, { method: 'POST', body: JSON.stringify(payload) }),
   setPrimaryProductImage: (productId: string, imageId: string) => request(`/api/admin/products/${productId}/images/${imageId}/primary`, { method: 'PATCH' }),
@@ -189,6 +194,11 @@ export const adminApi = {
   collectCod: (id: string, note?: string) =>
     request(`/api/admin/orders/${id}/cod-collect`, { method: 'POST', body: JSON.stringify({ note }) }),
   payments: () => request('/api/admin/payments'),
+  reviewManualPayment: (paymentId: string, decision: 'verified' | 'rejected', note?: string) =>
+    request(`/api/admin/payments/${paymentId}/manual-review`, {
+      method: 'POST',
+      body: JSON.stringify({ decision, note }),
+    }) as Promise<{ manual_verification_status: string; order_payment_status: string }>,
   businessSettings: () => request('/api/admin/business-settings'),
   updateBusinessSettings: (payload: unknown) => request('/api/admin/business-settings', { method: 'PUT', body: JSON.stringify(payload) }),
   aiStatus: () => request('/api/admin/ai/status'),

@@ -1071,11 +1071,34 @@ type PaymentRecord = {
   currency: string
   status: string
   refund_status: string
+  utr_reference?: string | null
+  manual_verification_status?: string
+  manual_reviewed_at?: string | null
+  manual_reviewed_by_name?: string | null
+  manual_review_note?: string | null
   created_at: string
 }
 
 export function PaymentsPage() {
   const payments = useApi<PaymentRecord[]>(() => adminApi.payments())
+  const [toast, setToast] = useState('')
+  const [reviewingPaymentId, setReviewingPaymentId] = useState('')
+
+  const reviewManualPayment = async (payment: PaymentRecord, decision: 'verified' | 'rejected') => {
+    const action = decision === 'verified' ? 'verify' : 'reject'
+    if (!window.confirm(`${action === 'verify' ? 'Verify' : 'Reject'} the Manual UPI reference for order ${payment.order_number}?`)) return
+    setReviewingPaymentId(payment.id)
+    try {
+      await adminApi.reviewManualPayment(payment.id, decision)
+      setToast(decision === 'verified' ? 'Manual UPI payment verified and order marked paid.' : 'Manual UPI reference rejected; order remains unpaid.')
+      payments.reload()
+    } catch (issue) {
+      setToast(issue instanceof Error ? issue.message : 'Manual UPI review failed.')
+    } finally {
+      setReviewingPaymentId('')
+    }
+  }
+
   return (
     <AdminShell title="Payment records" eyebrow="Transactions">
       {payments.loading ? <EmptyState title="Loading payments" text="Reading verified payment records." /> : payments.error ? <EmptyState title="Payments unavailable" text={payments.error} /> : payments.data?.length === 0 ? (
@@ -1083,23 +1106,39 @@ export function PaymentsPage() {
       ) : (
         <div className="table-shell">
           <table>
-            <thead><tr><th>Order</th><th>Customer</th><th>Provider / Method</th><th>Gateway Reference</th><th>Amount</th><th>Status</th><th>Refund</th></tr></thead>
+            <thead><tr><th>Order</th><th>Customer</th><th>Provider / Method</th><th>Gateway / UTR Reference</th><th>Amount</th><th>Payment Status</th><th>Manual Review</th><th>Reviewed By</th><th>Actions</th></tr></thead>
             <tbody>
               {payments.data?.map((p) => (
                 <tr key={p.id}>
                   <td><strong>{p.order_number}</strong></td>
                   <td>{p.customer_name}</td>
                   <td>{p.provider} ({p.payment_method})</td>
-                  <td>{p.gateway_payment_id || p.gateway_order_id || '—'}</td>
+                  <td>{p.gateway_payment_id || p.gateway_order_id || p.utr_reference || '—'}</td>
                   <td>₹{Number(p.amount).toLocaleString('en-IN')}</td>
                   <td><span className="status-chip">{p.status}</span></td>
-                  <td>{p.refund_status}</td>
+                  <td>{p.manual_verification_status === 'not_applicable' ? '—' : p.manual_verification_status || '—'}</td>
+                  <td>{p.manual_reviewed_by_name || (p.manual_reviewed_at ? new Date(p.manual_reviewed_at).toLocaleString() : '—')}</td>
+                  <td>
+                    {p.provider === 'manual' && p.payment_method === 'upi' && p.manual_verification_status === 'pending' ? (
+                      <div className="row-actions">
+                        <button type="button" disabled={reviewingPaymentId !== ''} onClick={() => void reviewManualPayment(p, 'verified')}>
+                          {reviewingPaymentId === p.id ? 'Saving…' : 'Verify'}
+                        </button>
+                        <button type="button" disabled={reviewingPaymentId !== ''} onClick={() => void reviewManualPayment(p, 'rejected')}>
+                          Reject
+                        </button>
+                      </div>
+                    ) : p.manual_review_note || p.refund_status !== 'none' ? (
+                      <span>{p.manual_review_note || p.refund_status}</span>
+                    ) : '—'}
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       )}
+      <Toast message={toast} />
     </AdminShell>
   )
 }
@@ -1123,6 +1162,43 @@ export function AnalyticsPage() {
 export function SettingsPage() {
   const settings = useApi<Record<string, unknown>>(() => adminApi.businessSettings())
   const [toast, setToast] = useState('')
+  const [manualUpiQrUrl, setManualUpiQrUrl] = useState('')
+  const [uploadingManualUpiQr, setUploadingManualUpiQr] = useState(false)
+  const data = settings.data ?? {}
+  const savedManualUpiQrUrl = String(data.manual_upi_qr_image_url ?? '')
+  const effectiveManualUpiQrUrl = manualUpiQrUrl || savedManualUpiQrUrl
+  const effectiveManualUpiQrPreview = effectiveManualUpiQrUrl
+    ? resolveAssetUrl(effectiveManualUpiQrUrl)
+    : ''
+
+  const uploadManualUpiQr = async (event: ChangeEvent<HTMLInputElement>) => {
+    const input = event.currentTarget
+    const file = input.files?.[0]
+    if (!file) return
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      setToast('Choose a JPEG, PNG, or WebP QR image.')
+      input.value = ''
+      return
+    }
+    if (file.size <= 0 || file.size > 5 * 1024 * 1024) {
+      setToast('QR image must be larger than 0 bytes and no larger than 5 MB.')
+      input.value = ''
+      return
+    }
+
+    setUploadingManualUpiQr(true)
+    try {
+      const uploaded = await adminApi.uploadPaymentQr(file)
+      setManualUpiQrUrl(uploaded.url)
+      setToast('QR image uploaded. Review the preview, then save settings.')
+    } catch (issue) {
+      setToast(issue instanceof Error ? issue.message : 'QR image upload failed.')
+    } finally {
+      setUploadingManualUpiQr(false)
+      input.value = ''
+    }
+  }
+
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
@@ -1155,6 +1231,12 @@ export function SettingsPage() {
         cod_max_amount: form.get('cod_max_amount') ? Number(form.get('cod_max_amount')) : null,
         online_card_enabled: form.get('online_card_enabled') === 'on',
         upi_enabled: form.get('upi_enabled') === 'on',
+        manual_upi_enabled: form.get('manual_upi_enabled') === 'on',
+        manual_upi_qr_image_url: effectiveManualUpiQrUrl || null,
+        manual_upi_id: String(form.get('manual_upi_id') || '') || null,
+        manual_upi_mobile: String(form.get('manual_upi_mobile') || '') || null,
+        manual_upi_receiver_name: String(form.get('manual_upi_receiver_name') || '') || null,
+        manual_upi_instructions: String(form.get('manual_upi_instructions') || '') || null,
         discount_enabled: form.get('discount_enabled') === 'on',
         discount_percent: Number(form.get('discount_percent') || 0),
         allow_customer_cancellation_until: String(form.get('allow_customer_cancellation_until') || 'ready_for_dispatch'),
@@ -1165,7 +1247,6 @@ export function SettingsPage() {
       setToast(issue instanceof Error ? issue.message : 'Settings update failed.')
     }
   }
-  const data = settings.data ?? {}
   return (
     <AdminShell title="Business settings" eyebrow="Shop & checkout profile">
       {settings.loading ? <EmptyState title="Loading settings" text="Reading verified business settings." /> : settings.error ? <EmptyState title="Settings unavailable" text={settings.error} /> : (
@@ -1218,7 +1299,45 @@ export function SettingsPage() {
             <label className="wide">Payment information note<textarea name="payment_information" rows={2} defaultValue={String(data.payment_information ?? '')} /></label>
           </div></section>
 
-          <div className="form-actions"><button className="copper-button" type="submit">Save settings</button></div>
+          <section>
+            <header><p className="eyebrow">Manual UPI</p><h2>Customer UPI payments</h2></header>
+            <div className="settings-grid">
+              <p className="pending-note wide">
+                Manual UPI orders stay pending until an administrator verifies the submitted transaction reference.
+              </p>
+              <label className="wide toggle-row">
+                <span><strong>Enable Manual UPI</strong><small>Show this payment option only when all required payment details are valid</small></span>
+                <input name="manual_upi_enabled" type="checkbox" defaultChecked={Boolean(data.manual_upi_enabled)} />
+              </label>
+              <label className="wide">
+                Upload GPay / UPI QR image
+                <input
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  onChange={(event) => void uploadManualUpiQr(event)}
+                  disabled={uploadingManualUpiQr}
+                />
+                <small>JPEG, PNG, or WebP; maximum 5 MB. The image is stored in Supabase Storage, not in the settings row.</small>
+              </label>
+              {uploadingManualUpiQr ? <p className="pending-note wide" role="status">Uploading QR image…</p> : null}
+              {effectiveManualUpiQrPreview ? (
+                <div className="wide">
+                  <p className="eyebrow">QR preview</p>
+                  <img
+                    src={effectiveManualUpiQrPreview}
+                    alt="Manual UPI QR preview"
+                    style={{ width: 'min(100%, 260px)', maxHeight: 300, objectFit: 'contain', border: '1px solid var(--line)', background: '#fff', padding: 8 }}
+                  />
+                </div>
+              ) : <p className="pending-note wide">No QR image uploaded.</p>}
+              <label>UPI ID<input name="manual_upi_id" type="text" maxLength={160} defaultValue={String(data.manual_upi_id ?? '')} placeholder="business@upi" /></label>
+              <label>Google Pay registered mobile<input name="manual_upi_mobile" type="tel" maxLength={32} defaultValue={String(data.manual_upi_mobile ?? '')} placeholder="9876543210" /></label>
+              <label className="wide">Receiver / business name<input name="manual_upi_receiver_name" type="text" maxLength={160} defaultValue={String(data.manual_upi_receiver_name ?? '')} /></label>
+              <label className="wide">Customer payment instructions<textarea name="manual_upi_instructions" rows={3} maxLength={1000} defaultValue={String(data.manual_upi_instructions ?? '')} /></label>
+            </div>
+          </section>
+
+          <div className="form-actions"><button className="copper-button" type="submit" disabled={uploadingManualUpiQr}>Save settings</button></div>
         </form>
       )}
       <Toast message={toast} />

@@ -33,6 +33,7 @@ ALLOWED_IMAGE_TYPES = {
 }
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 LOCAL_UPLOAD_DIR = Path(__file__).resolve().parents[2] / "uploads" / "products"
+LOCAL_QR_UPLOAD_DIR = Path(__file__).resolve().parents[2] / "uploads" / "business" / "payment-qr"
 
 
 class ProductImagePayload(BaseModel):
@@ -54,6 +55,88 @@ class CodCollectPayload(BaseModel):
     note: str | None = Field(default=None, max_length=300)
 
 
+class ManualPaymentReviewPayload(BaseModel):
+    decision: str
+    note: str | None = Field(default=None, max_length=400)
+
+
+def _image_signature_matches(content_type: str, data: bytes) -> bool:
+    if content_type in {"image/jpeg", "image/jpg"}:
+        return data.startswith(b"\xff\xd8\xff")
+    if content_type == "image/png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if content_type == "image/webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return False
+
+
+async def _store_admin_image(
+    data: bytes,
+    content_type: str,
+    object_directory: str,
+    local_upload_dir: Path,
+    local_url_prefix: str,
+) -> dict[str, str]:
+    ext = ALLOWED_IMAGE_TYPES[content_type]
+    filename = f"{uuid.uuid4().hex}{ext}"
+    settings = get_settings()
+    bucket = getattr(settings, "supabase_storage_bucket", "product-images").strip() or "product-images"
+    has_storage_url = bool(settings.supabase_url)
+    has_storage_key = bool(settings.supabase_service_role_key)
+
+    if has_storage_url and has_storage_key:
+        base_url = settings.supabase_url.rstrip("/")
+        object_path = f"{object_directory}/{filename}"
+        upload_url = f"{base_url}/storage/v1/object/{bucket}/{object_path}"
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                response = await client.post(
+                    upload_url,
+                    headers=supabase_admin_headers(
+                        settings.supabase_service_role_key,
+                        content_type,
+                    ),
+                    content=data,
+                )
+        except httpx.TimeoutException:
+            logger.warning("Admin image storage upload failed: reason=timeout")
+            raise HTTPException(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                detail="Image storage timed out. Please try again.",
+            )
+        except httpx.RequestError as exc:
+            logger.warning(
+                "Admin image storage upload failed: reason=transport_error exception_type=%s",
+                type(exc).__name__,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Image storage could not save the upload.",
+            )
+        if response.status_code not in {200, 201}:
+            logger.warning(
+                "Admin image storage upload failed: reason=provider_rejected status=%s",
+                response.status_code,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Image storage could not save the upload.",
+            )
+
+        public_url = f"{base_url}/storage/v1/object/public/{bucket}/{object_path}"
+        return {"url": public_url, "storage_mode": "supabase_storage"}
+
+    if has_storage_url or has_storage_key or settings.app_env.strip().lower() != "development":
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Image storage is not configured.",
+        )
+
+    local_upload_dir.mkdir(parents=True, exist_ok=True)
+    (local_upload_dir / filename).write_bytes(data)
+    return {"url": f"{local_url_prefix}/{filename}", "storage_mode": "local_backend"}
+
+
 @router.post("/api/admin/uploads/image")
 async def upload_product_image(
     file: UploadFile = File(...),
@@ -71,65 +154,41 @@ async def upload_product_image(
     if len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="Image size must not exceed 5 MB.")
 
-    ext = ALLOWED_IMAGE_TYPES[content_type]
-    filename = f"{uuid.uuid4().hex}{ext}"
-    settings = get_settings()
-    bucket = getattr(settings, "supabase_storage_bucket", "product-images").strip() or "product-images"
-    has_storage_url = bool(settings.supabase_url)
-    has_storage_key = bool(settings.supabase_service_role_key)
+    return await _store_admin_image(
+        data,
+        content_type,
+        "products",
+        LOCAL_UPLOAD_DIR,
+        "/uploads/products",
+    )
 
-    if has_storage_url and has_storage_key:
-        base_url = settings.supabase_url.rstrip("/")
-        object_path = f"products/{filename}"
-        upload_url = f"{base_url}/storage/v1/object/{bucket}/{object_path}"
-        try:
-            async with httpx.AsyncClient(timeout=20) as client:
-                response = await client.post(
-                    upload_url,
-                    headers=supabase_admin_headers(
-                        settings.supabase_service_role_key,
-                        content_type,
-                    ),
-                    content=data,
-                )
-        except httpx.TimeoutException:
-            logger.warning("Product image storage upload failed: reason=timeout")
-            raise HTTPException(
-                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-                detail="Image storage timed out. Please try again.",
-            )
-        except httpx.RequestError as exc:
-            logger.warning(
-                "Product image storage upload failed: reason=transport_error exception_type=%s",
-                type(exc).__name__,
-            )
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Image storage could not save the upload.",
-            )
-        if response.status_code not in {200, 201}:
-            logger.warning(
-                "Product image storage upload failed: reason=provider_rejected status=%s",
-                response.status_code,
-            )
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Image storage could not save the upload.",
-            )
 
-        public_url = f"{base_url}/storage/v1/object/public/{bucket}/{object_path}"
-        return {"url": public_url, "storage_mode": "supabase_storage"}
-
-    if has_storage_url or has_storage_key or settings.app_env.strip().lower() != "development":
+@router.post("/api/admin/uploads/payment-qr")
+async def upload_manual_upi_qr(
+    file: UploadFile = File(...),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> dict[str, str]:
+    content_type = (file.content_type or "").lower()
+    if content_type not in ALLOWED_IMAGE_TYPES:
         raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Product image storage is not configured.",
+            status_code=422,
+            detail="Only JPEG, PNG, and WebP QR images are supported.",
         )
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    if not data:
+        raise HTTPException(status_code=422, detail="Uploaded QR image is empty.")
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="QR image size must not exceed 5 MB.")
+    if not _image_signature_matches(content_type, data):
+        raise HTTPException(status_code=422, detail="The QR image content does not match its image type.")
 
-    LOCAL_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    target_path = LOCAL_UPLOAD_DIR / filename
-    target_path.write_bytes(data)
-    return {"url": f"/uploads/products/{filename}", "storage_mode": "local_backend"}
+    return await _store_admin_image(
+        data,
+        content_type,
+        "business/payment-qr",
+        LOCAL_QR_UPLOAD_DIR,
+        "/uploads/business/payment-qr",
+    )
 
 
 @router.get("/api/admin/products/{product_id}/images")
@@ -390,7 +449,9 @@ def admin_order_detail(
                 """
                 select id::text, provider, payment_method, gateway_order_id,
                        gateway_payment_id, amount, currency, status,
-                       refund_status, refund_reference, collected_at, created_at
+                       refund_status, refund_reference, collected_at,
+                       utr_reference, manual_verification_status, manual_reviewed_by::text,
+                       manual_reviewed_at, manual_review_note, created_at
                 from public.payments
                 where order_id = cast(:oid as uuid)
                 order by created_at desc
@@ -443,6 +504,15 @@ def admin_update_order_status(
             raise HTTPException(status_code=404, detail="Order not found.")
 
         next_payment_status = payload.payment_status or existing["payment_status"]
+        if (
+            existing["payment_method"] == "manual_upi"
+            and payload.payment_status is not None
+            and payload.payment_status != existing["payment_status"]
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="Manual UPI payment status can only be changed through payment verification.",
+            )
         # Security Rule: Never allow manual status edits to falsely claim online gateway payment success!
         if (
             next_payment_status == "paid"
@@ -655,16 +725,134 @@ def admin_list_payments(
                        p.customer_id::text, c.full_name as customer_name, c.phone as customer_phone,
                        p.provider, p.payment_method, p.gateway_order_id,
                        p.gateway_payment_id, p.amount, p.currency, p.status,
-                       p.refund_status, p.refund_reference, p.collected_at, p.created_at
+                       p.refund_status, p.refund_reference, p.collected_at,
+                       p.utr_reference, p.manual_verification_status, p.manual_reviewed_by::text,
+                       p.manual_reviewed_at, p.manual_review_note,
+                       reviewer.full_name as manual_reviewed_by_name, p.created_at
                 from public.payments p
                 join public.orders o on o.id = p.order_id
                 join public.customers c on c.id = p.customer_id
+                left join public.admin_profiles reviewer on reviewer.id = p.manual_reviewed_by
                 order by p.created_at desc
                 limit 200
                 """
             )
         ).mappings().all()
     return [dict(r) for r in rows]
+
+
+@router.post("/api/admin/payments/{payment_id}/manual-review")
+def review_manual_upi_payment(
+    payment_id: str,
+    payload: ManualPaymentReviewPayload,
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> dict[str, Any]:
+    db = require_configured_engine()
+    try:
+        validate_uuid(payment_id, "payment_id")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    if payload.decision not in {"verified", "rejected"}:
+        raise HTTPException(status_code=422, detail="Decision must be verified or rejected.")
+
+    note = payload.note.strip() if payload.note else None
+    with db.begin() as connection:
+        payment = connection.execute(
+            text(
+                """
+                select p.id::text, p.order_id::text, p.provider, p.payment_method,
+                       p.status, p.manual_verification_status,
+                       o.order_number, o.payment_method as order_payment_method,
+                       o.payment_status, o.status as order_status
+                from public.payments p
+                join public.orders o on o.id = p.order_id
+                where p.id = cast(:payment_id as uuid)
+                for update of p, o
+                """
+            ),
+            {"payment_id": payment_id},
+        ).mappings().first()
+        if payment is None:
+            raise HTTPException(status_code=404, detail="Payment not found.")
+        if (
+            payment["provider"] != "manual"
+            or payment["payment_method"] != "upi"
+            or payment["order_payment_method"] != "manual_upi"
+        ):
+            raise HTTPException(status_code=422, detail="Only Manual UPI payments can be reviewed here.")
+        if payment["manual_verification_status"] != "pending":
+            raise HTTPException(status_code=409, detail="This Manual UPI payment has already been reviewed.")
+        if payment["status"] != "pending" or payment["payment_status"] != "pending":
+            raise HTTPException(status_code=409, detail="Only pending Manual UPI payments can be reviewed.")
+        if payment["order_status"] == "cancelled":
+            raise HTTPException(status_code=409, detail="A cancelled order cannot be payment-verified.")
+
+        reviewed = connection.execute(
+            text(
+                """
+                update public.payments
+                set manual_verification_status = :decision,
+                    manual_reviewed_by = cast(:admin_id as uuid),
+                    manual_reviewed_at = timezone('utc', now()),
+                    manual_review_note = :note,
+                    status = case when :decision = 'verified' then 'paid' else status end,
+                    updated_at = timezone('utc', now())
+                where id = cast(:payment_id as uuid)
+                  and manual_verification_status = 'pending'
+                returning id::text, order_id::text, status,
+                          manual_verification_status, manual_reviewed_by::text,
+                          manual_reviewed_at, manual_review_note
+                """
+            ),
+            {
+                "decision": payload.decision,
+                "admin_id": admin["id"],
+                "note": note,
+                "payment_id": payment_id,
+            },
+        ).mappings().first()
+        if reviewed is None:
+            raise HTTPException(status_code=409, detail="This Manual UPI payment has already been reviewed.")
+
+        order_payment_status = payment["payment_status"]
+        if payload.decision == "verified":
+            connection.execute(
+                text(
+                    """
+                    update public.orders
+                    set payment_status = 'paid',
+                        updated_at = timezone('utc', now())
+                    where id = cast(:order_id as uuid)
+                      and payment_status <> 'paid'
+                    """
+                ),
+                {"order_id": payment["order_id"]},
+            )
+            order_payment_status = "paid"
+
+        decision_note = (
+            f"Manual UPI payment verified by {admin.get('full_name') or 'admin'}."
+            if payload.decision == "verified"
+            else f"Manual UPI payment reference rejected by {admin.get('full_name') or 'admin'}."
+        )
+        if note:
+            decision_note = f"{decision_note} {note}"
+        connection.execute(
+            text(
+                """
+                insert into public.order_status_history (order_id, status, note, changed_by, actor_type)
+                values (cast(:order_id as uuid), :status, :note, cast(:admin_id as uuid), 'admin')
+                """
+            ),
+            {
+                "order_id": payment["order_id"],
+                "status": payment["order_status"],
+                "note": decision_note[:400],
+                "admin_id": admin["id"],
+            },
+        )
+
+    return {**dict(reviewed), "order_payment_status": order_payment_status}
 
 
 @router.get("/api/admin/customers/{customer_id}")

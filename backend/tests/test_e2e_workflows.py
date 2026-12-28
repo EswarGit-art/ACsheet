@@ -2,9 +2,11 @@ import hashlib
 import hmac
 import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import IntegrityError
 
 from app.main import app
 
@@ -61,6 +63,12 @@ class InMemoryEcommerceDB:
             "cod_max_amount": 50000,
             "online_card_enabled": True,
             "upi_enabled": True,
+            "manual_upi_enabled": False,
+            "manual_upi_qr_image_url": None,
+            "manual_upi_id": None,
+            "manual_upi_mobile": None,
+            "manual_upi_receiver_name": None,
+            "manual_upi_instructions": None,
             "discount_enabled": False,
             "discount_percent": 0,
             "allow_customer_cancellation_until": "ready_for_dispatch",
@@ -96,6 +104,7 @@ class InMemoryEcommerceDB:
         self.order_items = []
         self.history = []
         self.payments = []
+        self.payment_insert_error = None
         self.movements = []
 
     def connect(self):
@@ -227,15 +236,17 @@ class _Conn:
         if "insert into public.order_status_history" in sql:
             self.db.history.append({
                 "id": f"h-{len(self.db.history)+1}",
-                "order_id": p["oid"],
+                "order_id": p.get("oid", p.get("order_id")),
                 "status": p.get("status", "pending_confirmation"),
                 "note": p.get("note"),
-                "actor_type": "system",
+                "actor_type": p.get("actor_type", "system"),
                 "created_at": "2026-12-21T10:05:00Z",
             })
             return StatefulResult([])
 
         if "insert into public.payments" in sql:
+            if self.db.payment_insert_error is not None:
+                raise self.db.payment_insert_error
             self.db.payments.append({
                 "id": self.db.payment_id,
                 "order_id": p["oid"],
@@ -250,6 +261,11 @@ class _Conn:
                 "refund_status": "none",
                 "refund_reference": None,
                 "collected_at": None,
+                "utr_reference": p.get("utr_reference"),
+                "manual_verification_status": p.get("manual_verification_status", "not_applicable"),
+                "manual_reviewed_by": None,
+                "manual_reviewed_at": None,
+                "manual_review_note": None,
                 "created_at": "2026-12-21T10:05:00Z",
             })
             return StatefulResult([])
@@ -280,6 +296,44 @@ class _Conn:
         if "from public.payments where order_id" in sql:
             return StatefulResult([pay for pay in self.db.payments if pay["order_id"] == p["oid"]])
 
+        if "from public.payments p" in sql and "for update of p, o" in sql:
+            payment = next((pay for pay in self.db.payments if pay["id"] == p["payment_id"]), None)
+            if payment is None:
+                return StatefulResult([])
+            order = self.db.orders[payment["order_id"]]
+            return StatefulResult([{
+                "id": payment["id"],
+                "order_id": payment["order_id"],
+                "provider": payment["provider"],
+                "payment_method": payment["payment_method"],
+                "status": payment["status"],
+                "manual_verification_status": payment["manual_verification_status"],
+                "order_number": order["order_number"],
+                "order_payment_method": order["payment_method"],
+                "payment_status": order["payment_status"],
+                "order_status": order["status"],
+            }])
+
+        if "update public.payments set manual_verification_status" in sql:
+            payment = next((pay for pay in self.db.payments if pay["id"] == p["payment_id"]), None)
+            if payment is None or payment["manual_verification_status"] != "pending":
+                return StatefulResult([])
+            payment["manual_verification_status"] = p["decision"]
+            payment["manual_reviewed_by"] = p["admin_id"]
+            payment["manual_reviewed_at"] = "2026-12-21T10:06:00Z"
+            payment["manual_review_note"] = p["note"]
+            if p["decision"] == "verified":
+                payment["status"] = "paid"
+            return StatefulResult([{
+                "id": payment["id"],
+                "order_id": payment["order_id"],
+                "status": payment["status"],
+                "manual_verification_status": payment["manual_verification_status"],
+                "manual_reviewed_by": payment["manual_reviewed_by"],
+                "manual_reviewed_at": payment["manual_reviewed_at"],
+                "manual_review_note": payment["manual_review_note"],
+            }])
+
         if "update public.orders set status = 'cancelled'" in sql:
             o = self.db.orders.get(p["oid"])
             if o:
@@ -295,7 +349,7 @@ class _Conn:
             return StatefulResult([])
 
         if "update public.orders set payment_status = 'paid'" in sql:
-            o = self.db.orders.get(p["oid"])
+            o = self.db.orders.get(p.get("oid", p.get("order_id")))
             if o:
                 o["payment_status"] = "paid"
                 if "new_status" in p:
@@ -493,6 +547,159 @@ class GuestE2EWorkflowTests(unittest.TestCase):
                 self.assertEqual(verify_resp.status_code, 200)
                 self.assertEqual(db.orders[db.order_id]["payment_status"], "paid")
                 self.assertEqual(db.orders[db.order_id]["status"], "confirmed")
+
+    def _enable_manual_upi(self, db: InMemoryEcommerceDB) -> None:
+        db.business_settings.update({
+            "manual_upi_enabled": True,
+            "manual_upi_qr_image_url": "https://storage.example.test/payment-qr.png",
+            "manual_upi_id": "roofverse@upi",
+            "manual_upi_mobile": "9876543210",
+            "manual_upi_receiver_name": "OMKARA STEEL ROOFING",
+            "manual_upi_instructions": "Pay the exact order amount and enter your UTR.",
+        })
+
+    def _place_manual_upi_order(self, idempotency_key: str):
+        return self.client.post(
+            "/api/orders",
+            json={
+                "customer": {
+                    "full_name": "UPI Buyer",
+                    "email": "upi-buyer@example.com",
+                    "phone": "9876543210",
+                },
+                "items": [{"product_id": "55555555-5555-5555-5555-555555555555", "quantity": 1}],
+                "delivery_method": "store_pickup",
+                "payment_method": "manual_upi",
+                "utr_reference": "UPI1234567890",
+                "idempotency_key": idempotency_key,
+            },
+        )
+
+    @staticmethod
+    def _duplicate_constraint_error(constraint_name: str) -> IntegrityError:
+        original_error = Exception(
+            f'duplicate key value violates unique constraint "{constraint_name}"'
+        )
+        original_error.diag = SimpleNamespace(constraint_name=constraint_name)
+        return IntegrityError("insert into public.payments", {}, original_error)
+
+    def test_duplicate_manual_upi_utr_constraint_returns_conflict(self) -> None:
+        db = InMemoryEcommerceDB()
+        self._enable_manual_upi(db)
+        db.payment_insert_error = self._duplicate_constraint_error(
+            "payments_manual_utr_reference_unique_idx"
+        )
+        with (
+            patch("app.main.settings.supabase_url", "https://example.invalid"),
+            patch("app.main.settings.supabase_anon_key", "anon-key"),
+            patch("app.main.engine", db),
+        ):
+            response = self._place_manual_upi_order("manual-upi-duplicate-utr")
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(
+            response.json()["detail"],
+            "This UTR or transaction reference has already been submitted.",
+        )
+
+    def test_unrelated_unique_constraint_is_not_reported_as_duplicate_utr(self) -> None:
+        db = InMemoryEcommerceDB()
+        self._enable_manual_upi(db)
+        db.payment_insert_error = self._duplicate_constraint_error("payments_order_id_key")
+        with (
+            patch("app.main.settings.supabase_url", "https://example.invalid"),
+            patch("app.main.settings.supabase_anon_key", "anon-key"),
+            patch("app.main.engine", db),
+        ):
+            response = self._place_manual_upi_order("manual-upi-unrelated-unique")
+
+        self.assertEqual(response.status_code, 503)
+        self.assertNotEqual(
+            response.json()["detail"],
+            "This UTR or transaction reference has already been submitted.",
+        )
+
+    def test_manual_upi_order_requires_reference_and_waits_for_admin_verification(self) -> None:
+        db = InMemoryEcommerceDB()
+        self._enable_manual_upi(db)
+        with (
+            patch("app.main.settings.supabase_url", "https://example.invalid"),
+            patch("app.main.settings.supabase_anon_key", "anon-key"),
+            patch("app.main.engine", db),
+        ):
+            order_response = self._place_manual_upi_order("manual-upi-0001")
+            self.assertEqual(order_response.status_code, 200)
+            self.assertFalse(order_response.json()["requires_online_payment"])
+            self.assertEqual(db.orders[db.order_id]["payment_status"], "pending")
+            self.assertEqual(db.orders[db.order_id]["payment_method"], "manual_upi")
+            self.assertEqual(db.payments[0]["provider"], "manual")
+            self.assertEqual(db.payments[0]["payment_method"], "upi")
+            self.assertEqual(db.payments[0]["utr_reference"], "UPI1234567890")
+            self.assertEqual(db.payments[0]["manual_verification_status"], "pending")
+            self.assertEqual(db.payments[0]["status"], "pending")
+
+            unauthenticated = self.client.post(
+                f"/api/admin/payments/{db.payment_id}/manual-review",
+                json={"decision": "verified"},
+            )
+            self.assertEqual(unauthenticated.status_code, 401)
+
+            headers = {"Authorization": "Bearer admin-token"}
+            with patch("app.main.httpx.AsyncClient", return_value=self._mock_client(db.admin_id)):
+                bypass = self.client.patch(
+                    f"/api/admin/orders/{db.order_id}/status",
+                    headers=headers,
+                    json={"status": "pending_confirmation", "payment_status": "paid"},
+                )
+                self.assertEqual(bypass.status_code, 422)
+                self.assertEqual(db.orders[db.order_id]["payment_status"], "pending")
+
+                verified = self.client.post(
+                    f"/api/admin/payments/{db.payment_id}/manual-review",
+                    headers=headers,
+                    json={"decision": "verified"},
+                )
+                self.assertEqual(verified.status_code, 200)
+                self.assertEqual(verified.json()["manual_verification_status"], "verified")
+                self.assertEqual(verified.json()["order_payment_status"], "paid")
+                self.assertEqual(db.orders[db.order_id]["payment_status"], "paid")
+                self.assertEqual(db.payments[0]["status"], "paid")
+                self.assertEqual(db.payments[0]["manual_reviewed_by"], db.admin_id)
+                self.assertIsNotNone(db.payments[0]["manual_reviewed_at"])
+
+                duplicate = self.client.post(
+                    f"/api/admin/payments/{db.payment_id}/manual-review",
+                    headers=headers,
+                    json={"decision": "rejected"},
+                )
+                self.assertEqual(duplicate.status_code, 409)
+                self.assertEqual(db.orders[db.order_id]["payment_status"], "paid")
+
+    def test_manual_upi_rejection_does_not_mark_order_paid(self) -> None:
+        db = InMemoryEcommerceDB()
+        self._enable_manual_upi(db)
+        with (
+            patch("app.main.settings.supabase_url", "https://example.invalid"),
+            patch("app.main.settings.supabase_anon_key", "anon-key"),
+            patch("app.main.engine", db),
+        ):
+            order_response = self._place_manual_upi_order("manual-upi-0002")
+            self.assertEqual(order_response.status_code, 200)
+
+            with patch("app.main.httpx.AsyncClient", return_value=self._mock_client(db.admin_id)):
+                rejected = self.client.post(
+                    f"/api/admin/payments/{db.payment_id}/manual-review",
+                    headers={"Authorization": "Bearer admin-token"},
+                    json={"decision": "rejected", "note": "Reference not found in bank statement."},
+                )
+
+            self.assertEqual(rejected.status_code, 200)
+            self.assertEqual(rejected.json()["manual_verification_status"], "rejected")
+            self.assertEqual(rejected.json()["order_payment_status"], "pending")
+            self.assertEqual(db.orders[db.order_id]["payment_status"], "pending")
+            self.assertEqual(db.payments[0]["status"], "pending")
+            self.assertEqual(db.payments[0]["manual_reviewed_by"], db.admin_id)
+            self.assertEqual(db.payments[0]["manual_review_note"], "Reference not found in bank statement.")
 
 
 if __name__ == "__main__":

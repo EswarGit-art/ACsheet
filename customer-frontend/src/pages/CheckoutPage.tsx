@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { Fragment, useEffect, useMemo, useState, type FormEvent } from 'react'
 import { NavLink, useNavigate, useSearchParams } from 'react-router-dom'
 import { PageFrame, PageHeading } from '../components/Layout'
 import { useStore } from '../context/storeContextDef'
@@ -8,6 +8,7 @@ import {
   normalizePhoneInput,
   placeOrder,
   previewCheckout,
+  resolveAssetUrl,
   verifyRazorpayPayment,
   type CheckoutConfig,
   type CheckoutPreview,
@@ -38,6 +39,7 @@ function PaymentMethodIcon({ id }: { id: string }) {
   if (id === 'razorpay_upi') return <span className="pay-icon" aria-hidden="true">UPI</span>
   if (id === 'razorpay_debit_card') return <span className="pay-icon" aria-hidden="true">DC</span>
   if (id === 'razorpay_credit_card') return <span className="pay-icon" aria-hidden="true">CC</span>
+  if (id === 'manual_upi') return <span className="pay-icon" aria-hidden="true">UPI</span>
   if (id === 'cod') return <span className="pay-icon" aria-hidden="true">₹</span>
   return <span className="pay-icon" aria-hidden="true">SHOP</span>
 }
@@ -68,6 +70,7 @@ export function CheckoutPage() {
   // Step 3 & 4: Delivery & Payment
   const [deliveryMethod, setDeliveryMethod] = useState<string>('store_pickup')
   const [paymentMethod, setPaymentMethod] = useState<string>('')
+  const [utrReference, setUtrReference] = useState('')
   const [notes, setNotes] = useState('')
 
   const [preview, setPreview] = useState<CheckoutPreview | null>(null)
@@ -201,6 +204,16 @@ export function CheckoutPage() {
     if (validateAddressStep()) setStep(3)
   }
 
+  const handlePaymentStepContinue = () => {
+    if (!chosenPayment || !chosenPayment.eligible) return
+    if (paymentMethod === 'manual_upi' && !/^[A-Za-z0-9][A-Za-z0-9-]{5,63}$/.test(utrReference.trim())) {
+      setError('Enter a valid UTR or transaction reference before continuing.')
+      return
+    }
+    setError('')
+    setStep(5)
+  }
+
   const handlePlaceOrder = async () => {
     setError('')
     if (!validateCustomerStep()) {
@@ -213,6 +226,11 @@ export function CheckoutPage() {
     }
     if (!chosenPayment || !chosenPayment.eligible) {
       setError('Select an active and eligible payment method before placing your order.')
+      setStep(4)
+      return
+    }
+    if (paymentMethod === 'manual_upi' && !/^[A-Za-z0-9][A-Za-z0-9-]{5,63}$/.test(utrReference.trim())) {
+      setError('Enter a valid UTR or transaction reference before placing your order.')
       setStep(4)
       return
     }
@@ -244,6 +262,7 @@ export function CheckoutPage() {
         items: checkoutItems,
         delivery_method: deliveryMethod,
         payment_method: paymentMethod,
+        utr_reference: paymentMethod === 'manual_upi' ? utrReference.trim() : null,
         notes: notes.trim() || null,
         idempotency_key: idempotencyKey,
       })
@@ -325,26 +344,81 @@ export function CheckoutPage() {
   }
 
   const renderPaymentCard = (opt: PaymentOption) => (
-    <label
-      key={opt.id}
-      className={`payment-option-card ${paymentMethod === opt.id ? 'selected' : ''} ${!opt.eligible ? 'disabled' : ''}`}
-    >
-      <input
-        type="radio"
-        name="payment_method"
-        disabled={!opt.eligible}
-        checked={paymentMethod === opt.id}
-        onChange={() => setPaymentMethod(opt.id)}
-      />
-      <PaymentMethodIcon id={opt.id} />
-      <div className="payment-card-body">
-        <div className="radio-title-row">
-          <strong>{opt.label}</strong>
-          <span className={`stock-pill ${opt.eligible ? 'in-stock' : 'out-stock'}`}>{opt.status_label}</span>
+    <Fragment key={opt.id}>
+      <label
+        className={`payment-option-card ${paymentMethod === opt.id ? 'selected' : ''} ${!opt.eligible ? 'disabled' : ''}`}
+      >
+        <input
+          type="radio"
+          name="payment_method"
+          disabled={!opt.eligible}
+          checked={paymentMethod === opt.id}
+          onChange={() => {
+            setPaymentMethod(opt.id)
+            setError('')
+          }}
+        />
+        <PaymentMethodIcon id={opt.id} />
+        <div className="payment-card-body">
+          <div className="radio-title-row">
+            <strong>{opt.label}</strong>
+            <span className={`stock-pill ${opt.eligible ? 'in-stock' : 'out-stock'}`}>{opt.status_label}</span>
+          </div>
+          <p className="pending-note">{opt.description}</p>
         </div>
-        <p className="pending-note">{opt.description}</p>
-      </div>
-    </label>
+      </label>
+      {paymentMethod === 'manual_upi' && opt.id === 'manual_upi' ? (
+        <div className="panel-card manual-upi-payment-details">
+          <p className="eyebrow">Manual UPI Payment</p>
+          {opt.qr_image_url ? (
+            <img
+              src={resolveAssetUrl(opt.qr_image_url)}
+              alt="Business UPI payment QR code"
+              style={{ display: 'block', width: 'min(100%, 260px)', margin: '12px auto', objectFit: 'contain' }}
+            />
+          ) : null}
+          <p><strong>UPI ID:</strong> <code>{opt.upi_id}</code></p>
+          <button
+            type="button"
+            className="secondary-action dark-outline small-btn"
+            onClick={async () => {
+              try {
+                if (!navigator.clipboard?.writeText) throw new Error('Clipboard access is unavailable.')
+                await navigator.clipboard.writeText(opt.upi_id || '')
+                showToast('UPI ID copied.')
+              } catch {
+                setError('Could not copy the UPI ID. Please copy it manually.')
+              }
+            }}
+          >
+            Copy UPI ID
+          </button>
+          <p><strong>Google Pay number:</strong> {opt.mobile}</p>
+          <p><strong>Receiver:</strong> {opt.receiver_name}</p>
+          <p className="pending-note" style={{ whiteSpace: 'pre-wrap' }}>{opt.instructions}</p>
+          <label className="stacked-label">
+            UTR / Transaction reference
+            <input
+              type="text"
+              autoComplete="off"
+              minLength={6}
+              maxLength={64}
+              pattern="[A-Za-z0-9][A-Za-z0-9-]{5,63}"
+              required
+              value={utrReference}
+              onChange={(event) => {
+                setUtrReference(event.target.value)
+                setError('')
+              }}
+              placeholder="Enter the reference shown by your UPI app"
+            />
+          </label>
+          <p className="pending-note" role="status">
+            Payment remains pending until the business verifies this reference. Entering a reference does not mark the order as paid.
+          </p>
+        </div>
+      ) : null}
+    </Fragment>
   )
 
   return (
@@ -512,15 +586,16 @@ export function CheckoutPage() {
                 </div>
                 {!paymentOptions.some((p) => p.eligible) ? (
                   <p className="error-text" style={{ marginTop: 12 }}>
-                    No online payment gateway or offline payment option is currently enabled by the business. Enable COD, Pay at Shop, or Razorpay in Admin Business Settings.
+                    No eligible payment option is currently enabled. Ask the business to configure an available payment method.
                   </p>
                 ) : null}
+                {error ? <p className="error-text" role="alert">{error}</p> : null}
                 <div className="step-actions">
                   <button
                     type="button"
                     className="primary-action"
                     disabled={!chosenPayment || !chosenPayment.eligible}
-                    onClick={() => setStep(5)}
+                    onClick={handlePaymentStepContinue}
                   >
                     Review Order
                   </button>
@@ -575,6 +650,9 @@ export function CheckoutPage() {
                       <button type="button" className="text-link-btn" onClick={() => setStep(4)}>Edit</button>
                     </div>
                     <p><strong>{chosenPayment?.label || 'Not selected'}</strong></p>
+                    {paymentMethod === 'manual_upi' ? (
+                      <p className="pending-note">UTR submitted: <strong>{utrReference.trim()}</strong> · Awaiting business verification</p>
+                    ) : null}
                   </div>
                 </div>
 
@@ -612,7 +690,9 @@ export function CheckoutPage() {
                   >
                     {placing
                       ? 'Placing Secure Order...'
-                      : paymentMethod === 'cod' || paymentMethod === 'pay_at_shop'
+                      : paymentMethod === 'manual_upi'
+                        ? `Submit Reference & Place Order (₹${Number(preview?.totals.total_amount ?? cart.estimated_total).toLocaleString('en-IN')})`
+                        : paymentMethod === 'cod' || paymentMethod === 'pay_at_shop'
                         ? `Place Order (${chosenPayment?.label} · ₹${Number(preview?.totals.total_amount ?? cart.estimated_total).toLocaleString('en-IN')})`
                         : `Pay & Place Order (${chosenPayment?.label} · ₹${Number(preview?.totals.total_amount ?? cart.estimated_total).toLocaleString('en-IN')})`}
                   </button>

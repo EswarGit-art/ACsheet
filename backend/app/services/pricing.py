@@ -1,4 +1,5 @@
 from decimal import Decimal
+import re
 from typing import Any
 
 from sqlalchemy import text
@@ -34,6 +35,12 @@ DEFAULT_BUSINESS_CONFIG: dict[str, Any] = {
     "cod_max_amount": None,
     "upi_enabled": False,
     "online_card_enabled": False,
+    "manual_upi_enabled": False,
+    "manual_upi_qr_image_url": None,
+    "manual_upi_id": None,
+    "manual_upi_mobile": None,
+    "manual_upi_receiver_name": None,
+    "manual_upi_instructions": None,
     "discount_enabled": False,
     "discount_percent": Decimal("0.00"),
     "allow_customer_cancellation_until": "ready_for_dispatch",
@@ -58,6 +65,37 @@ def is_razorpay_configured() -> bool:
         getattr(settings, "razorpay_key_id", "").strip()
         and getattr(settings, "razorpay_key_secret", "").strip()
     )
+
+
+def manual_upi_configuration(config: dict[str, Any]) -> dict[str, str] | None:
+    if not bool(config.get("manual_upi_enabled")):
+        return None
+
+    qr_image_url = str(config.get("manual_upi_qr_image_url") or "").strip()
+    upi_id = str(config.get("manual_upi_id") or "").strip()
+    mobile = str(config.get("manual_upi_mobile") or "").strip()
+    receiver_name = str(config.get("manual_upi_receiver_name") or "").strip()
+    instructions = str(config.get("manual_upi_instructions") or "").strip()
+
+    if not all((qr_image_url, receiver_name, instructions)):
+        return None
+    if not (
+        qr_image_url.startswith("https://")
+        or qr_image_url.startswith("/uploads/business/payment-qr/")
+    ):
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{2,128}@[A-Za-z0-9.-]{2,64}", upi_id):
+        return None
+    if not re.fullmatch(r"[6-9]\d{9}", mobile):
+        return None
+
+    return {
+        "qr_image_url": qr_image_url,
+        "upi_id": upi_id,
+        "mobile": mobile,
+        "receiver_name": receiver_name,
+        "instructions": instructions,
+    }
 
 
 def evaluate_pincode_serviceability(
@@ -173,7 +211,7 @@ def build_payment_options(
     card_configured = razorpay_ready and card_business_enabled
     upi_configured = razorpay_ready and upi_business_enabled
 
-    return [
+    options = [
         {
             "id": "razorpay_upi",
             "group": "online",
@@ -237,6 +275,22 @@ def build_payment_options(
             "description": shop_reason,
         },
     ]
+    manual_upi = manual_upi_configuration(config)
+    if manual_upi is not None:
+        options.append(
+            {
+                "id": "manual_upi",
+                "group": "offline",
+                "label": "Manual UPI",
+                "provider": "manual",
+                "configured": True,
+                "eligible": True,
+                "status_label": "Available",
+                "description": "Pay using the QR code or UPI details. Payment remains pending until the business verifies your reference.",
+                **manual_upi,
+            }
+        )
+    return options
 
 
 def compute_order_totals(

@@ -2562,9 +2562,67 @@ class BusinessSettingsPayload(BaseModel):
     cod_max_amount: Decimal | None = Field(default=None, ge=0)
     upi_enabled: bool = False
     online_card_enabled: bool = False
+    manual_upi_enabled: bool = False
+    manual_upi_qr_image_url: str | None = Field(default=None, max_length=2048)
+    manual_upi_id: str | None = Field(default=None, max_length=160)
+    manual_upi_mobile: str | None = Field(default=None, max_length=32)
+    manual_upi_receiver_name: str | None = Field(default=None, max_length=160)
+    manual_upi_instructions: str | None = Field(default=None, max_length=1000)
     discount_enabled: bool = False
     discount_percent: Decimal = Field(default=Decimal("0.00"), ge=0, le=100)
     allow_customer_cancellation_until: str = "ready_for_dispatch"
+
+    @field_validator(
+        "manual_upi_qr_image_url",
+        "manual_upi_id",
+        "manual_upi_mobile",
+        "manual_upi_receiver_name",
+        "manual_upi_instructions",
+        mode="before",
+    )
+    @classmethod
+    def clean_manual_upi_text(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
+
+    @field_validator("manual_upi_qr_image_url")
+    @classmethod
+    def validate_manual_upi_qr_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if (
+            settings.app_env.strip().lower() == "development"
+            and value.startswith("/uploads/business/payment-qr/")
+        ):
+            return value
+        bucket = settings.supabase_storage_bucket.strip() or "product-images"
+        expected_prefix = (
+            f"{settings.supabase_url.rstrip('/')}/storage/v1/object/public/"
+            f"{bucket}/business/payment-qr/"
+        )
+        if not settings.supabase_url or not value.startswith(expected_prefix):
+            raise ValueError("Upload the QR image using the payment QR image uploader.")
+        return value
+
+    @field_validator("manual_upi_id")
+    @classmethod
+    def validate_manual_upi_id(cls, value: str | None) -> str | None:
+        if value is not None and not re.fullmatch(r"[A-Za-z0-9_.-]{2,128}@[A-Za-z0-9.-]{2,64}", value):
+            raise ValueError("Enter a valid UPI ID.")
+        return value
+
+    @field_validator("manual_upi_mobile")
+    @classmethod
+    def normalize_manual_upi_mobile(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        from app.core.validation import normalize_indian_phone
+
+        try:
+            return normalize_indian_phone(value)
+        except ValueError as exc:
+            raise ValueError("Enter a valid Indian mobile number.") from exc
 
 
 @app.get("/api/admin/business-settings")
@@ -2599,6 +2657,12 @@ def get_business_settings(
             "pay_at_shop_enabled": False,
             "upi_enabled": False,
             "online_card_enabled": False,
+            "manual_upi_enabled": False,
+            "manual_upi_qr_image_url": None,
+            "manual_upi_id": None,
+            "manual_upi_mobile": None,
+            "manual_upi_receiver_name": None,
+            "manual_upi_instructions": None,
             "discount_enabled": False,
             "discount_percent": 0,
             "allow_customer_cancellation_until": "ready_for_dispatch",
@@ -2613,6 +2677,21 @@ def update_business_settings(
     db: Engine = Depends(public_database),
     admin: dict[str, Any] = Depends(get_admin_profile),
 ) -> dict[str, Any]:
+    if payload.manual_upi_enabled and any(
+        not getattr(payload, field)
+        for field in (
+            "manual_upi_qr_image_url",
+            "manual_upi_id",
+            "manual_upi_mobile",
+            "manual_upi_receiver_name",
+            "manual_upi_instructions",
+        )
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Complete the Manual UPI QR, UPI ID, mobile number, receiver name, and instructions before enabling it.",
+        )
+
     with db.begin() as connection:
         existing = connection.execute(
             text("select id::text from public.business_settings limit 1")
@@ -2632,6 +2711,8 @@ def update_business_settings(
                         delivery_enabled, delivery_charge, free_delivery_threshold,
                         serviceable_pincodes, pickup_enabled,
                         cod_enabled, pay_at_shop_enabled, cod_max_amount, upi_enabled, online_card_enabled,
+                        manual_upi_enabled, manual_upi_qr_image_url, manual_upi_id, manual_upi_mobile,
+                        manual_upi_receiver_name, manual_upi_instructions,
                         discount_enabled, discount_percent, allow_customer_cancellation_until
                     )
                     values (
@@ -2644,6 +2725,8 @@ def update_business_settings(
                         :delivery_enabled, :delivery_charge, :free_delivery_threshold,
                         :serviceable_pincodes, :pickup_enabled,
                         :cod_enabled, :pay_at_shop_enabled, :cod_max_amount, :upi_enabled, :online_card_enabled,
+                        :manual_upi_enabled, :manual_upi_qr_image_url, :manual_upi_id, :manual_upi_mobile,
+                        :manual_upi_receiver_name, :manual_upi_instructions,
                         :discount_enabled, :discount_percent, :allow_customer_cancellation_until
                     )
                     returning *
@@ -2681,6 +2764,12 @@ def update_business_settings(
                         cod_max_amount=:cod_max_amount,
                         upi_enabled=:upi_enabled,
                         online_card_enabled=:online_card_enabled,
+                        manual_upi_enabled=:manual_upi_enabled,
+                        manual_upi_qr_image_url=:manual_upi_qr_image_url,
+                        manual_upi_id=:manual_upi_id,
+                        manual_upi_mobile=:manual_upi_mobile,
+                        manual_upi_receiver_name=:manual_upi_receiver_name,
+                        manual_upi_instructions=:manual_upi_instructions,
                         discount_enabled=:discount_enabled,
                         discount_percent=:discount_percent,
                         allow_customer_cancellation_until=:allow_customer_cancellation_until,
