@@ -804,7 +804,15 @@ export function InventoryPage() {
   )
 }
 
-type Quotation = { id: string; quotation_number: string; quotation_date: string; total_amount: number; status: string; full_name: string; phone: string }
+type Quotation = { id: string; quotation_number: string; quotation_date: string; total_amount: number; status?: string | null; full_name: string; phone: string }
+
+const QUOTATION_STATUS_LABELS: Record<string, string> = {
+  draft: 'Draft',
+  pending: 'Pending',
+  approved: 'Approved',
+  rejected: 'Rejected',
+  expired: 'Expired',
+}
 
 export function QuotationsPage() {
   const quotations = useApi<Quotation[]>(() => adminApi.quotations())
@@ -812,7 +820,40 @@ export function QuotationsPage() {
   return (
     <AdminShell title="Quotation management" eyebrow="Sales enquiries">
       {quotations.loading ? <EmptyState title="Loading quotations" text="Reading quotation records." /> : quotations.error ? <EmptyState title="Quotations unavailable" text={quotations.error} /> : quotations.data?.length === 0 ? <EmptyState title="No quotations available" text="No quotation records have been received." /> : (
-        <div className="table-shell"><table><thead><tr><th>Reference</th><th>Customer</th><th>Phone</th><th>Total</th><th>Status</th></tr></thead><tbody>{quotations.data?.map((quotation) => <tr key={quotation.id}><td><strong>{quotation.quotation_number}</strong></td><td>{quotation.full_name}</td><td>{quotation.phone}</td><td>₹{Number(quotation.total_amount).toLocaleString('en-IN')}</td><td><select className="table-select" value={quotation.status} onChange={async (event) => { try { await adminApi.updateQuotationStatus(quotation.id, event.target.value); quotations.reload(); setToast('Quotation status updated.') } catch (issue) { setToast(issue instanceof Error ? issue.message : 'Status update failed.') } }}><option value="draft">Draft</option><option value="pending">Pending</option><option value="approved">Approved</option><option value="rejected">Rejected</option><option value="expired">Expired</option></select></td></tr>)}</tbody></table></div>
+        <div className="table-shell"><table><thead><tr><th>Reference</th><th>Customer</th><th>Phone</th><th>Total</th><th>Status</th></tr></thead><tbody>{quotations.data?.map((quotation) => {
+          const statusKey = quotation.status?.trim().toLowerCase() ?? ''
+          const statusLabel = QUOTATION_STATUS_LABELS[statusKey] ?? (quotation.status?.trim() || 'Unknown')
+          return (
+            <tr key={quotation.id}>
+              <td><strong>{quotation.quotation_number}</strong></td>
+              <td>{quotation.full_name}</td>
+              <td>{quotation.phone}</td>
+              <td>₹{Number(quotation.total_amount).toLocaleString('en-IN')}</td>
+              <td>
+                <span className="status-chip">{statusLabel}</span>
+                <select
+                  className="table-select"
+                  aria-label={`Change status for quotation ${quotation.quotation_number}`}
+                  value=""
+                  onChange={async (event) => {
+                    try {
+                      await adminApi.updateQuotationStatus(quotation.id, event.target.value)
+                      quotations.reload()
+                      setToast('Quotation status updated.')
+                    } catch (issue) {
+                      setToast(issue instanceof Error ? issue.message : 'Status update failed.')
+                    }
+                  }}
+                >
+                  <option value="" disabled>Change status</option>
+                  {Object.entries(QUOTATION_STATUS_LABELS).map(([value, label]) => (
+                    <option key={value} value={value}>{label}</option>
+                  ))}
+                </select>
+              </td>
+            </tr>
+          )
+        })}</tbody></table></div>
       )}
       <Toast message={toast} />
     </AdminShell>
