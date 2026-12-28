@@ -1940,9 +1940,16 @@ def list_quotations(
                 """
                 select q.id::text, q.quotation_number, q.quotation_date, q.valid_until,
                        q.subtotal, q.discount, q.tax, q.total_amount, q.status, q.notes,
-                       c.full_name, c.phone
+                       c.full_name, c.phone, linked_order.order_number as linked_order_number
                 from public.quotations q
                 join public.customers c on c.id = q.customer_id
+                left join lateral (
+                    select o.order_number
+                    from public.orders o
+                    where o.quotation_id = q.id
+                    order by o.created_at
+                    limit 1
+                ) linked_order on true
                 order by q.created_at desc
                 """
             )
@@ -1978,6 +1985,174 @@ def update_quotation_status(
     if row is None:
         raise HTTPException(status_code=404, detail="Quotation not found.")
     return dict(row)
+
+
+@app.post("/api/admin/quotations/{quotation_id}/convert-to-order")
+def convert_quotation_to_order(
+    quotation_id: uuid.UUID,
+    db: Engine = Depends(public_database),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> dict[str, Any]:
+    quotation_id_text = str(quotation_id)
+    idempotency_key = f"quotation:{quotation_id_text}"
+
+    with db.begin() as connection:
+        quotation = connection.execute(
+            text(
+                """
+                select q.id::text, q.quotation_number, q.customer_id::text,
+                       q.subtotal, q.discount, q.tax, q.total_amount, q.status, q.notes,
+                       c.full_name as customer_name, c.email as customer_email,
+                       c.phone as customer_phone
+                from public.quotations q
+                join public.customers c on c.id = q.customer_id
+                where q.id = cast(:quotation_id as uuid)
+                for update of q
+                """
+            ),
+            {"quotation_id": quotation_id_text},
+        ).mappings().first()
+        if quotation is None:
+            raise HTTPException(status_code=404, detail="Quotation not found.")
+        if quotation["status"] != "approved":
+            raise HTTPException(
+                status_code=409,
+                detail="Only approved quotations can be converted to an order.",
+            )
+
+        existing_order = connection.execute(
+            text(
+                """
+                select id::text, quotation_id::text, order_number, status, total_amount
+                from public.orders
+                where quotation_id = cast(:quotation_id as uuid)
+                   or idempotency_key = :idempotency_key
+                order by created_at
+                limit 1
+                """
+            ),
+            {
+                "quotation_id": quotation_id_text,
+                "idempotency_key": idempotency_key,
+            },
+        ).mappings().first()
+        if existing_order is not None:
+            if existing_order["quotation_id"] != quotation_id_text:
+                raise HTTPException(
+                    status_code=409,
+                    detail="The quotation idempotency key is already linked to another order.",
+                )
+            return {
+                "already_converted": True,
+                "order": {
+                    **dict(existing_order),
+                    "quotation_id": quotation_id_text,
+                    "quotation_number": quotation["quotation_number"],
+                },
+            }
+
+        quotation_items = connection.execute(
+            text(
+                """
+                select product_id::text, product_name, quantity, unit_price, total_price
+                from public.quotation_items
+                where quotation_id = cast(:quotation_id as uuid)
+                order by created_at, id
+                """
+            ),
+            {"quotation_id": quotation_id_text},
+        ).mappings().all()
+        if not quotation_items:
+            raise HTTPException(
+                status_code=409,
+                detail="Quotation has no items and cannot be converted.",
+            )
+
+        date_prefix = connection.execute(
+            text("select to_char(timezone('utc', now()), 'YYYYMMDD')")
+        ).scalar_one()
+        order_number = f"ORD-{date_prefix}-{uuid.uuid4().hex[:8].upper()}"
+        order = connection.execute(
+            text(
+                """
+                insert into public.orders (
+                    order_number, customer_id, quotation_id, subtotal, delivery_charge,
+                    tax_amount, discount_amount, total_amount, status, payment_status,
+                    payment_method, notes, idempotency_key,
+                    customer_name, customer_email, customer_phone
+                )
+                values (
+                    :order_number, cast(:customer_id as uuid), cast(:quotation_id as uuid),
+                    :subtotal, 0, :tax_amount, :discount_amount, :total_amount,
+                    'pending_confirmation', 'pending', 'enquiry', :notes, :idempotency_key,
+                    :customer_name, :customer_email, :customer_phone
+                )
+                returning id::text, order_number, status, total_amount
+                """
+            ),
+            {
+                "order_number": order_number,
+                "customer_id": quotation["customer_id"],
+                "quotation_id": quotation_id_text,
+                "subtotal": quotation["subtotal"],
+                "tax_amount": quotation["tax"],
+                "discount_amount": quotation["discount"],
+                "total_amount": quotation["total_amount"],
+                "notes": quotation["notes"],
+                "idempotency_key": idempotency_key,
+                "customer_name": quotation["customer_name"],
+                "customer_email": quotation["customer_email"],
+                "customer_phone": quotation["customer_phone"],
+            },
+        ).mappings().first()
+        if order is None:
+            raise HTTPException(status_code=500, detail="Order conversion did not return the created order.")
+
+        for item in quotation_items:
+            connection.execute(
+                text(
+                    """
+                    insert into public.order_items (
+                        order_id, product_id, product_name, quantity,
+                        unit_price, total_price
+                    )
+                    values (
+                        cast(:order_id as uuid), cast(:product_id as uuid), :product_name,
+                        :quantity, :unit_price, :total_price
+                    )
+                    """
+                ),
+                {"order_id": order["id"], **dict(item)},
+            )
+
+        connection.execute(
+            text(
+                """
+                insert into public.order_status_history (
+                    order_id, status, note, changed_by, actor_type
+                )
+                values (
+                    cast(:order_id as uuid), 'pending_confirmation', :note,
+                    cast(:changed_by as uuid), 'admin'
+                )
+                """
+            ),
+            {
+                "order_id": order["id"],
+                "note": f"Created from approved quotation {quotation['quotation_number']}; awaiting customer confirmation of delivery and payment details.",
+                "changed_by": admin["id"],
+            },
+        )
+
+    return {
+        "already_converted": False,
+        "order": {
+            **dict(order),
+            "quotation_id": quotation_id_text,
+            "quotation_number": quotation["quotation_number"],
+        },
+    }
+
 
 
 class QuotationItemPayload(BaseModel):
@@ -2344,9 +2519,11 @@ def list_orders(
                        o.subtotal, o.delivery_charge, o.tax_amount, o.discount_amount,
                        o.total_amount, o.status, o.payment_status,
                        o.payment_method, o.delivery_method, o.notes, o.created_at,
+                       o.quotation_id::text, q.quotation_number,
                        c.id::text as customer_id, c.full_name, c.phone
                 from public.orders o
                 join public.customers c on c.id = o.customer_id
+                left join public.quotations q on q.id = o.quotation_id
                 order by o.created_at desc
                 """
             )

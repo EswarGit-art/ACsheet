@@ -804,7 +804,7 @@ export function InventoryPage() {
   )
 }
 
-type Quotation = { id: string; quotation_number: string; quotation_date: string; total_amount: number; status?: string | null; full_name: string; phone: string }
+type Quotation = { id: string; quotation_number: string; quotation_date: string; total_amount: number; status?: string | null; full_name: string; phone: string; linked_order_number?: string | null }
 
 const QUOTATION_STATUS_LABELS: Record<string, string> = {
   draft: 'Draft',
@@ -817,10 +817,27 @@ const QUOTATION_STATUS_LABELS: Record<string, string> = {
 export function QuotationsPage() {
   const quotations = useApi<Quotation[]>(() => adminApi.quotations())
   const [toast, setToast] = useState('')
+  const [convertingId, setConvertingId] = useState('')
+
+  const convertQuotation = async (quotation: Quotation) => {
+    if (!window.confirm(`Convert approved quotation ${quotation.quotation_number} into an order? The customer must confirm delivery and payment details before fulfilment.`)) return
+    setConvertingId(quotation.id)
+    try {
+      const result = await adminApi.convertQuotationToOrder(quotation.id)
+      quotations.reload()
+      setToast(result.already_converted
+        ? `This quotation is already linked to order ${result.order.order_number}.`
+        : `Order ${result.order.order_number} created successfully.`)
+    } catch (issue) {
+      setToast(issue instanceof Error ? issue.message : 'Could not convert quotation to an order.')
+    } finally {
+      setConvertingId('')
+    }
+  }
   return (
     <AdminShell title="Quotation management" eyebrow="Sales enquiries">
       {quotations.loading ? <EmptyState title="Loading quotations" text="Reading quotation records." /> : quotations.error ? <EmptyState title="Quotations unavailable" text={quotations.error} /> : quotations.data?.length === 0 ? <EmptyState title="No quotations available" text="No quotation records have been received." /> : (
-        <div className="table-shell"><table><thead><tr><th>Reference</th><th>Customer</th><th>Phone</th><th>Total</th><th>Status</th></tr></thead><tbody>{quotations.data?.map((quotation) => {
+        <div className="table-shell"><table><thead><tr><th>Reference</th><th>Customer</th><th>Phone</th><th>Total</th><th>Status</th><th>Order</th></tr></thead><tbody>{quotations.data?.map((quotation) => {
           const statusKey = quotation.status?.trim().toLowerCase() ?? ''
           const statusLabel = QUOTATION_STATUS_LABELS[statusKey] ?? (quotation.status?.trim() || 'Unknown')
           return (
@@ -851,6 +868,7 @@ export function QuotationsPage() {
                   ))}
                 </select>
               </td>
+              <td>{quotation.linked_order_number ? <strong>{quotation.linked_order_number}</strong> : statusKey === 'approved' ? <button type="button" disabled={convertingId !== ''} onClick={() => void convertQuotation(quotation)}>{convertingId === quotation.id ? 'Converting…' : 'Convert to Order'}</button> : '—'}</td>
             </tr>
           )
         })}</tbody></table></div>
@@ -863,6 +881,7 @@ export function QuotationsPage() {
 type Order = {
   id: string
   order_number: string
+  quotation_number?: string | null
   order_date: string
   total_amount: number
   status: string
@@ -920,7 +939,7 @@ export function OrdersPage() {
             <tbody>
               {orders.data?.map((order) => (
                 <tr key={order.id}>
-                  <td><strong>{order.order_number}</strong></td>
+                  <td><strong>{order.order_number}</strong>{order.quotation_number ? <div style={{ fontSize: 10 }}>From quotation {order.quotation_number}</div> : null}</td>
                   <td>{order.full_name}<div style={{ fontSize: 10 }}>{order.phone}</div></td>
                   <td>{order.payment_method || 'Not recorded'}</td>
                   <td>₹{Number(order.total_amount).toLocaleString('en-IN')}</td>

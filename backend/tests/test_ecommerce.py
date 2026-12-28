@@ -5,8 +5,11 @@ import io
 import json
 import tempfile
 import unittest
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from pathlib import Path
+from threading import Lock
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -23,7 +26,7 @@ from app.core.validation import (
     normalize_indian_phone,
     normalize_pin_code,
 )
-from app.main import app
+from app.main import app, convert_quotation_to_order, get_admin_profile, public_database
 from app.services.pricing import (
     DEFAULT_BUSINESS_CONFIG,
     build_payment_options,
@@ -72,6 +75,111 @@ class FakeEngine:
 
     def begin(self):
         return FakeConnection(self._handler)
+
+
+class FakeQuotationConversionConnection:
+    def __init__(self, database) -> None:
+        self.database = database
+
+    def __enter__(self):
+        self.database.lock.acquire()
+        self.snapshot = (
+            list(self.database.orders),
+            list(self.database.order_items),
+            list(self.database.status_history),
+        )
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if exc_type is not None:
+            (
+                self.database.orders,
+                self.database.order_items,
+                self.database.status_history,
+            ) = self.snapshot
+        self.database.lock.release()
+        return None
+
+    def execute(self, statement, params=None):
+        query = str(statement).lower()
+        params = params or {}
+        self.database.statements.append(query)
+
+        if "from public.quotations q" in query and "for update of q" in query:
+            quotation = self.database.quotation
+            if quotation is None or quotation["id"] != params["quotation_id"]:
+                return FakeResult()
+            return FakeResult([dict(quotation)])
+        if "from public.orders" in query and query.lstrip().startswith("select"):
+            matched = next(
+                (
+                    order for order in self.database.orders
+                    if order["quotation_id"] == params["quotation_id"]
+                    or order["idempotency_key"] == params["idempotency_key"]
+                ),
+                None,
+            )
+            return FakeResult([dict(matched)] if matched else [])
+        if "from public.quotation_items" in query:
+            return FakeResult([dict(item) for item in self.database.quotation_items])
+        if "select to_char(timezone('utc', now())" in query:
+            return FakeResult(scalar="20261228")
+        if "insert into public.orders" in query:
+            self.database.created_order_params = dict(params)
+            order = {
+                "id": f"00000000-0000-0000-0000-{len(self.database.orders) + 101:012d}",
+                "order_number": params["order_number"],
+                "status": "pending_confirmation",
+                "total_amount": params["total_amount"],
+                "quotation_id": params["quotation_id"],
+                "idempotency_key": params["idempotency_key"],
+                "customer_id": params["customer_id"],
+                "payment_status": "pending",
+                "payment_method": "enquiry",
+                "notes": params["notes"],
+            }
+            self.database.orders.append(order)
+            return FakeResult([dict(order)])
+        if "insert into public.order_items" in query:
+            self.database.order_items.append(dict(params))
+            return FakeResult()
+        if "insert into public.order_status_history" in query:
+            self.database.status_history.append({**params, "actor_type": "admin"})
+            return FakeResult()
+        raise AssertionError(f"Unexpected quotation conversion query: {statement}")
+
+
+class FakeQuotationConversionDatabase:
+    def __init__(self, status="approved", include_quotation=True) -> None:
+        self.lock = Lock()
+        self.quotation = {
+            "id": "00000000-0000-0000-0000-000000000020",
+            "quotation_number": "RV-20261228-9BD4167F",
+            "customer_id": "00000000-0000-0000-0000-000000000021",
+            "subtotal": Decimal("200.00"),
+            "discount": Decimal("10.00"),
+            "tax": Decimal("5.00"),
+            "total_amount": Decimal("195.00"),
+            "status": status,
+            "notes": "Confirm delivery access.",
+            "customer_name": "Test Customer",
+            "customer_email": "customer@example.test",
+            "customer_phone": "9876543210",
+        } if include_quotation else None
+        self.quotation_items = [{
+            "product_id": "00000000-0000-0000-0000-000000000022",
+            "product_name": "AC Sheet",
+            "quantity": Decimal("2"),
+            "unit_price": Decimal("100.00"),
+            "total_price": Decimal("200.00"),
+        }]
+        self.orders = []
+        self.order_items = []
+        self.status_history = []
+        self.statements = []
+
+    def begin(self):
+        return FakeQuotationConversionConnection(self)
 
 
 class FakeProductDetailConnection:
@@ -389,9 +497,171 @@ class EcommerceBackendTests(unittest.TestCase):
             ("GET", "/api/admin/orders/00000000-0000-0000-0000-000000000001"),
             ("POST", "/api/admin/orders/00000000-0000-0000-0000-000000000001/cod-collect"),
             ("PATCH", "/api/admin/orders/00000000-0000-0000-0000-000000000001/status"),
+            ("POST", "/api/admin/quotations/00000000-0000-0000-0000-000000000020/convert-to-order"),
         ):
             resp = self.client.request(method, path, json={})
             self.assertEqual(resp.status_code, 401, f"{method} {path} should require admin auth")
+
+    def _post_quotation_conversion(self, database):
+        overrides = {
+            get_admin_profile: lambda: {
+                "id": "00000000-0000-0000-0000-000000000023",
+                "role": "admin",
+            },
+            public_database: lambda: database,
+        }
+        with patch.dict(app.dependency_overrides, overrides):
+            return self.client.post(
+                "/api/admin/quotations/00000000-0000-0000-0000-000000000020/convert-to-order",
+            )
+
+    def test_approved_quotation_conversion_copies_customer_amounts_items_without_checkout_side_effects(self) -> None:
+        database = FakeQuotationConversionDatabase()
+
+        response = self._post_quotation_conversion(database)
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertFalse(payload["already_converted"])
+        self.assertEqual(payload["order"]["quotation_id"], database.quotation["id"])
+        self.assertEqual(payload["order"]["quotation_number"], database.quotation["quotation_number"])
+        self.assertEqual(payload["order"]["status"], "pending_confirmation")
+        self.assertEqual(len(database.orders), 1)
+        self.assertEqual(database.orders[0]["customer_id"], database.quotation["customer_id"])
+        self.assertEqual(database.orders[0]["payment_status"], "pending")
+        self.assertEqual(database.orders[0]["payment_method"], "enquiry")
+        self.assertEqual(database.created_order_params["subtotal"], Decimal("200.00"))
+        self.assertEqual(database.created_order_params["tax_amount"], Decimal("5.00"))
+        self.assertEqual(database.created_order_params["discount_amount"], Decimal("10.00"))
+        self.assertEqual(database.created_order_params["total_amount"], Decimal("195.00"))
+        self.assertEqual(
+            database.created_order_params["idempotency_key"],
+            f"quotation:{database.quotation['id']}",
+        )
+        self.assertEqual(len(database.order_items), 1)
+        copied_item = database.order_items[0]
+        self.assertEqual(copied_item["product_id"], database.quotation_items[0]["product_id"])
+        self.assertEqual(copied_item["product_name"], "AC Sheet")
+        self.assertEqual(copied_item["quantity"], Decimal("2"))
+        self.assertEqual(copied_item["unit_price"], Decimal("100.00"))
+        self.assertEqual(copied_item["total_price"], Decimal("200.00"))
+        self.assertEqual(database.status_history[0]["actor_type"], "admin")
+        self.assertTrue(any("for update of q" in query for query in database.statements))
+        self.assertFalse(any("insert into public.payments" in query for query in database.statements))
+        self.assertFalse(any("inventory_movements" in query for query in database.statements))
+        self.assertFalse(any("from public.products" in query for query in database.statements))
+
+    def test_quotation_conversion_rejects_nonapproved_and_missing_quotations(self) -> None:
+        pending_database = FakeQuotationConversionDatabase(status="pending")
+        pending_response = self._post_quotation_conversion(pending_database)
+        self.assertEqual(pending_response.status_code, 409)
+        self.assertEqual(pending_database.orders, [])
+
+        missing_database = FakeQuotationConversionDatabase(include_quotation=False)
+        missing_response = self._post_quotation_conversion(missing_database)
+        self.assertEqual(missing_response.status_code, 404)
+        self.assertEqual(missing_database.orders, [])
+
+    def test_quotation_conversion_returns_existing_order_without_duplicates(self) -> None:
+        database = FakeQuotationConversionDatabase()
+
+        first_response = self._post_quotation_conversion(database)
+        second_response = self._post_quotation_conversion(database)
+
+        self.assertEqual(first_response.status_code, 200)
+        self.assertEqual(second_response.status_code, 200)
+        self.assertFalse(first_response.json()["already_converted"])
+        self.assertTrue(second_response.json()["already_converted"])
+        self.assertEqual(
+            first_response.json()["order"]["id"],
+            second_response.json()["order"]["id"],
+        )
+        self.assertEqual(len(database.orders), 1)
+        self.assertEqual(len(database.order_items), 1)
+
+    def test_concurrent_quotation_conversion_is_serialized_and_idempotent(self) -> None:
+        database = FakeQuotationConversionDatabase()
+        admin = {"id": "00000000-0000-0000-0000-000000000023", "role": "admin"}
+        quotation_id = uuid.UUID("00000000-0000-0000-0000-000000000020")
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(
+                lambda _: convert_quotation_to_order(quotation_id, database, admin),
+                range(2),
+            ))
+
+        self.assertEqual(sorted(result["already_converted"] for result in results), [False, True])
+        self.assertEqual(results[0]["order"]["id"], results[1]["order"]["id"])
+        self.assertEqual(len(database.orders), 1)
+        self.assertEqual(len(database.order_items), 1)
+
+    def test_admin_lists_expose_the_order_and_quotation_link(self) -> None:
+        order = {
+            "id": "00000000-0000-0000-0000-000000000024",
+            "order_number": "ORD-20261228-A1B2C3D4",
+            "order_date": "2026-12-28",
+            "subtotal": Decimal("200.00"),
+            "delivery_charge": Decimal("0.00"),
+            "tax_amount": Decimal("5.00"),
+            "discount_amount": Decimal("10.00"),
+            "total_amount": Decimal("195.00"),
+            "status": "pending_confirmation",
+            "payment_status": "pending",
+            "payment_method": "enquiry",
+            "delivery_method": None,
+            "notes": "Confirm delivery access.",
+            "created_at": "2026-12-28T00:00:00Z",
+            "quotation_id": "00000000-0000-0000-0000-000000000020",
+            "quotation_number": "RV-20261228-9BD4167F",
+            "customer_id": "00000000-0000-0000-0000-000000000021",
+            "full_name": "Test Customer",
+            "phone": "9876543210",
+        }
+        quotation = {
+            "id": "00000000-0000-0000-0000-000000000020",
+            "quotation_number": "RV-20261228-9BD4167F",
+            "quotation_date": "2026-12-28",
+            "valid_until": None,
+            "subtotal": Decimal("200.00"),
+            "discount": Decimal("10.00"),
+            "tax": Decimal("5.00"),
+            "total_amount": Decimal("195.00"),
+            "status": "approved",
+            "notes": "Confirm delivery access.",
+            "full_name": "Test Customer",
+            "phone": "9876543210",
+            "linked_order_number": order["order_number"],
+        }
+        statements = []
+
+        def handler(sql, _params):
+            statements.append(sql.lower())
+            if "from public.quotations q" in sql.lower():
+                return FakeResult([quotation])
+            if "from public.orders o" in sql.lower():
+                return FakeResult([order])
+            raise AssertionError(f"Unexpected admin list query: {sql}")
+
+        overrides = {
+            get_admin_profile: lambda: {"id": "00000000-0000-0000-0000-000000000023", "role": "admin"},
+            public_database: lambda: FakeEngine(handler),
+        }
+        with patch.dict(app.dependency_overrides, overrides):
+            orders_response = self.client.get("/api/admin/orders")
+            quotations_response = self.client.get("/api/admin/quotations")
+
+        self.assertEqual(orders_response.status_code, 200)
+        self.assertEqual(
+            orders_response.json()[0]["quotation_number"],
+            "RV-20261228-9BD4167F",
+        )
+        self.assertEqual(quotations_response.status_code, 200)
+        self.assertEqual(
+            quotations_response.json()[0]["linked_order_number"],
+            order["order_number"],
+        )
+        self.assertTrue(any("left join public.quotations q" in sql for sql in statements))
+        self.assertTrue(any("left join lateral" in sql for sql in statements))
 
     def test_checkout_config_and_public_business_info_require_database(self) -> None:
         with patch("app.main.engine", None):

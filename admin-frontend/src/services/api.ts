@@ -181,6 +181,7 @@ export const adminApi = {
   addInventoryMovement: (payload: unknown) => request('/api/admin/inventory/movements', { method: 'POST', body: JSON.stringify(payload) }),
   quotations: () => request('/api/admin/quotations'),
   updateQuotationStatus: (id: string, status: string) => request(`/api/admin/quotations/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status }) }),
+  convertQuotationToOrder: (id: string) => request(`/api/admin/quotations/${id}/convert-to-order`, { method: 'POST' }) as Promise<{ already_converted: boolean; order: { id: string; order_number: string } }>,
   orders: () => request('/api/admin/orders'),
   orderDetail: (id: string) => request(`/api/admin/orders/${id}`),
   updateOrderStatus: (id: string, status: string, payment_status?: string, note?: string) =>
