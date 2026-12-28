@@ -74,6 +74,47 @@ class FakeEngine:
         return FakeConnection(self._handler)
 
 
+class FakeProductDetailConnection:
+    def __init__(self, product, images, related_products) -> None:
+        self.product = product
+        self.images = images
+        self.related_products = related_products
+        self.statements: list[tuple[str, dict]] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return None
+
+    def execute(self, statement, params=None):
+        query = str(statement).lower()
+        params = params or {}
+        self.statements.append((query, params))
+        if ":category_id is null" in query:
+            raise ProgrammingError(
+                statement,
+                params,
+                AmbiguousParameter("could not determine data type of parameter"),
+            )
+        if "from public.product_images" in query:
+            return FakeResult(rows=self.images)
+        if "p.id <> cast(:product_id as uuid)" in query:
+            self.related_params = params
+            return FakeResult(rows=self.related_products)
+        if "select p.id::text, p.category_id::text" in query:
+            return FakeResult(rows=[self.product])
+        raise AssertionError(f"Unexpected product detail query: {statement}")
+
+
+class FakeProductDetailEngine:
+    def __init__(self, connection) -> None:
+        self.connection = connection
+
+    def connect(self):
+        return self.connection
+
+
 class FakeStorageResponse:
     def __init__(self, status_code: int) -> None:
         self.status_code = status_code
@@ -364,6 +405,86 @@ class EcommerceBackendTests(unittest.TestCase):
             resp = self.client.get("/api/products?paginated=true&page=1&page_size=12")
         self.assertEqual(resp.status_code, 503)
         self.assertEqual(resp.json()["detail"], "Database integration pending.")
+
+    def test_product_detail_types_nullable_category_parameter_and_returns_images_and_related(self) -> None:
+        product_id = "00000000-0000-0000-0000-000000000001"
+        category_id = "00000000-0000-0000-0000-000000000002"
+        product = {
+            "id": product_id,
+            "category_id": category_id,
+            "product_name": "AC Sheet",
+            "category_name": "AC Roofing Sheet",
+            "category_slug": "ac-roofing-sheet",
+        }
+        image = {
+            "id": "00000000-0000-0000-0000-000000000003",
+            "image_url": "/uploads/ac-sheet-detail.jpg",
+        }
+        related_product = {
+            "id": "00000000-0000-0000-0000-000000000004",
+            "product_name": "Related AC Sheet",
+            "category_name": "AC Roofing Sheet",
+        }
+        connection = FakeProductDetailConnection(product, [image], [related_product])
+
+        # Confirm the fake database reproduces PostgreSQL's original 42P08 condition.
+        with self.assertRaises(ProgrammingError) as raised:
+            connection.execute(
+                "select :category_id is null",
+                {"category_id": None},
+            )
+        self.assertEqual(raised.exception.orig.sqlstate, "42P08")
+
+        with patch("app.main.engine", FakeProductDetailEngine(connection)):
+            response = self.client.get(f"/api/products/{product_id}")
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["category_id"], category_id)
+        self.assertEqual(body["category_name"], "AC Roofing Sheet")
+        self.assertEqual(body["images"], [image])
+        self.assertEqual(body["related_products"], [related_product])
+        related_query = next(
+            query.lower()
+            for query, _ in connection.statements
+            if "p.id <> cast(:product_id as uuid)" in query.lower()
+        )
+        self.assertIn("cast(:category_id as uuid) is null", related_query)
+        self.assertNotIn("and (:category_id is null", related_query)
+
+    def test_product_detail_with_nullable_category_returns_images_and_unfiltered_related_products(self) -> None:
+        product_id = "00000000-0000-0000-0000-000000000011"
+        product = {
+            "id": product_id,
+            "category_id": None,
+            "product_name": "Uncategorized Sheet",
+            "category_name": None,
+            "category_slug": None,
+        }
+        related_product = {
+            "id": "00000000-0000-0000-0000-000000000012",
+            "product_name": "Related Sheet",
+            "category_name": "Different Category",
+        }
+        connection = FakeProductDetailConnection(product, [], [related_product])
+
+        with patch("app.main.engine", FakeProductDetailEngine(connection)):
+            response = self.client.get(f"/api/products/{product_id}")
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertIsNone(body["category_id"])
+        self.assertEqual(body["images"], [])
+        self.assertEqual(body["related_products"], [related_product])
+        self.assertIsNone(connection.related_params["category_id"])
+        self.assertEqual(connection.related_params["product_id"], product_id)
+        self.assertTrue(
+            any(
+                "cast(:category_id as uuid) is null" in query
+                for query, _ in connection.statements
+                if "p.id <> cast(:product_id as uuid)" in query
+            )
+        )
 
     def test_public_products_types_optional_postgres_parameters(self) -> None:
         class PostgreSQLParameterTypingConnection:

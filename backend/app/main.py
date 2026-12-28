@@ -1224,7 +1224,7 @@ def get_public_product(product_id: str, db: Engine | None = Depends(optional_dat
                 where p.id <> cast(:product_id as uuid)
                   and p.is_active = true
                   and p.is_available = true
-                  and (:category_id is null or p.category_id = cast(:category_id as uuid))
+                  and (cast(:category_id as uuid) is null or p.category_id = cast(:category_id as uuid))
                 order by p.product_name
                 limit 4
                 """
