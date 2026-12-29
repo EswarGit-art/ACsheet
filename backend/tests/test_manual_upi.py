@@ -178,6 +178,154 @@ class ManualUpiAdminApiTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 401)
 
+    def test_admin_order_detail_and_manual_upi_verify_reject_flow(self):
+        class FakeAllResult:
+            def __init__(self, rows=None):
+                self.rows = rows or []
+
+            def mappings(self):
+                return self
+
+            def first(self):
+                return self.rows[0] if self.rows else None
+
+            def all(self):
+                return list(self.rows)
+
+        class FakeOrderDb:
+            def __init__(self):
+                self.order = {
+                    "id": "22222222-2222-2222-2222-222222222222",
+                    "order_number": "ORD-20261229-UPI01",
+                    "order_date": "2026-12-29",
+                    "subtotal": 1000.0,
+                    "delivery_charge": 0.0,
+                    "tax_amount": 0.0,
+                    "discount_amount": 0.0,
+                    "total_amount": 1000.0,
+                    "status": "pending_confirmation",
+                    "payment_status": "pending",
+                    "payment_method": "manual_upi",
+                    "delivery_method": "store_pickup",
+                    "delivery_address_snapshot": {"pickup": True},
+                    "notes": None,
+                    "cancellation_reason": None,
+                    "cancelled_at": None,
+                    "expected_delivery_date": None,
+                    "delivery_info": None,
+                    "created_at": "2026-12-29T10:00:00Z",
+                    "updated_at": "2026-12-29T10:00:00Z",
+                    "customer_id": "44444444-4444-4444-4444-444444444444",
+                    "customer_name": "Test Customer",
+                    "customer_phone": "9876543210",
+                    "customer_email": "customer@example.test",
+                }
+                self.payment = {
+                    "id": "33333333-3333-3333-3333-333333333333",
+                    "order_id": self.order["id"],
+                    "provider": "manual",
+                    "payment_method": "upi",
+                    "gateway_order_id": None,
+                    "gateway_payment_id": None,
+                    "amount": 1000.0,
+                    "currency": "INR",
+                    "status": "pending",
+                    "refund_status": "none",
+                    "refund_reference": None,
+                    "collected_at": None,
+                    "utr_reference": "UTR-2026-TEST01",
+                    "manual_verification_status": "pending",
+                    "manual_reviewed_by": None,
+                    "manual_reviewed_at": None,
+                    "manual_review_note": None,
+                    "created_at": "2026-12-29T10:00:00Z",
+                }
+                self.history = []
+
+            def connect(self):
+                return FakeOrderConn(self)
+
+            def begin(self):
+                return FakeOrderConn(self)
+
+        class FakeOrderConn:
+            def __init__(self, db):
+                self.db = db
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return None
+
+            def execute(self, statement, params=None):
+                q = " ".join(str(statement).split()).lower()
+                p = params or {}
+                if "from public.orders o join public.customers c" in q:
+                    return FakeAllResult([dict(self.db.order)])
+                if "from public.order_items" in q:
+                    return FakeAllResult([])
+                if "from public.order_status_history" in q:
+                    return FakeAllResult(list(self.db.history))
+                if "select id::text, provider, payment_method" in q and "from public.payments" in q:
+                    return FakeAllResult([dict(self.db.payment)])
+                if "from public.payments p join public.orders o" in q:
+                    return FakeAllResult([
+                        {
+                            **self.db.payment,
+                            "order_number": self.db.order["order_number"],
+                            "order_payment_method": self.db.order["payment_method"],
+                            "payment_status": self.db.order["payment_status"],
+                            "order_status": self.db.order["status"],
+                        }
+                    ])
+                if "update public.payments" in q:
+                    if self.db.payment["manual_verification_status"] != "pending":
+                        return FakeAllResult([])
+                    self.db.payment["manual_verification_status"] = p["decision"]
+                    self.db.payment["manual_reviewed_by"] = p["admin_id"]
+                    self.db.payment["manual_reviewed_at"] = "2026-12-29T11:00:00Z"
+                    self.db.payment["manual_review_note"] = p["note"]
+                    if p["decision"] == "verified":
+                        self.db.payment["status"] = "paid"
+                    return FakeAllResult([dict(self.db.payment)])
+                if "update public.orders set payment_status = 'paid'" in q:
+                    self.db.order["payment_status"] = "paid"
+                    return FakeAllResult([dict(self.db.order)])
+                if "insert into public.order_status_history" in q:
+                    self.db.history.append({
+                        "id": "55555555-5555-5555-5555-555555555555",
+                        "status": p["status"],
+                        "note": p["note"],
+                        "actor_type": "admin",
+                        "created_at": "2026-12-29T11:00:00Z",
+                    })
+                    return FakeAllResult([])
+                raise AssertionError(f"Unexpected query: {q}")
+
+        db = FakeOrderDb()
+        self._override_admin()
+        with patch("app.api.admin_ecommerce_routes.require_configured_engine", return_value=db):
+            detail = self.client.get(f"/api/admin/orders/{db.order['id']}")
+            self.assertEqual(detail.status_code, 200)
+            self.assertEqual(detail.json()["payments"][0]["utr_reference"], "UTR-2026-TEST01")
+            self.assertEqual(detail.json()["payments"][0]["manual_verification_status"], "pending")
+
+            verified = self.client.post(
+                f"/api/admin/payments/{db.payment['id']}/manual-review",
+                json={"decision": "verified", "note": "Matched bank statement"},
+            )
+            self.assertEqual(verified.status_code, 200)
+            self.assertEqual(verified.json()["manual_verification_status"], "verified")
+            self.assertEqual(verified.json()["order_payment_status"], "paid")
+            self.assertEqual(db.payment["manual_review_note"], "Matched bank statement")
+
+            duplicate = self.client.post(
+                f"/api/admin/payments/{db.payment['id']}/manual-review",
+                json={"decision": "rejected"},
+            )
+            self.assertEqual(duplicate.status_code, 409)
+
 
 if __name__ == "__main__":
     unittest.main()

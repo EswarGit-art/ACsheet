@@ -953,8 +953,8 @@ def lookup_guest_order(payload: GuestOrderLookupPayload) -> dict[str, Any]:
                 left join public.customers c on c.id = o.customer_id
                 where upper(btrim(o.order_number)) = :order_num
                   and (
-                      (:email is not null and lower(btrim(coalesce(o.customer_email, c.email))) = :email)
-                      or (:phone is not null and btrim(coalesce(o.customer_phone, c.phone)) = :phone)
+                      (cast(:email as text) is not null and lower(btrim(coalesce(o.customer_email, c.email))) = cast(:email as text))
+                      or (cast(:phone as text) is not null and btrim(coalesce(o.customer_phone, c.phone)) = cast(:phone as text))
                   )
                 limit 1
                 """
