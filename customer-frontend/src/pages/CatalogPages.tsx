@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { NavLink, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { PageFrame, PageHeading } from '../components/Layout'
+import { PageMetadata } from '../components/PageMetadata'
 import { ProductFlipCard } from '../components/ProductFlipCard'
 import { ProductPhoto } from '../components/ProductPhoto'
 import { ProductPhotoFallback } from '../components/ProductPhotoFallback'
@@ -486,6 +487,15 @@ export function ProductDetailPage() {
 
   return (
     <PageFrame className="detail-page">
+      {product && product.id === id ? (
+        <PageMetadata
+          title={`${product.product_name} | OMKARA STEEL ROOFING`}
+          description={`${product.product_name}${product.category_name ? ` (${product.category_name})` : ''}. ${product.description?.trim()
+            || `Contact OMKARA STEEL ROOFING to confirm product specifications and availability.`}`}
+          canonicalPath={`/products/${encodeURIComponent(product.id)}`}
+          image={product.images?.find((image) => image.is_primary)?.image_url || product.image_url || undefined}
+        />
+      ) : null}
       {error ? (
         <div className="empty-state"><p className="eyebrow">Product unavailable</p><h2>Details are pending.</h2><p>{error}</p><NavLink className="primary-action" to="/products">Back to products</NavLink></div>
       ) : !product ? (

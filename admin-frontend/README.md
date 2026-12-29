@@ -1,5 +1,17 @@
 # React + TypeScript + Vite
 
+## Search indexing protection
+
+The admin deployment includes `noindex, nofollow` metadata in its HTML and
+serves the matching `X-Robots-Tag` response header on all routes. Its robots
+file allows crawlers to request pages so they can observe those noindex
+directives. This is separate from authentication; existing protected routes
+remain responsible for access control.
+
+If an admin URL is already indexed, verify deployment first, then use Google
+Search Console's Removals tool for the admin property. Keep the noindex
+response in place until Google recrawls the affected URLs.
+
 This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
 
 Currently, two official plugins are available:

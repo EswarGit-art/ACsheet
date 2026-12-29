@@ -1,5 +1,26 @@
 # React + TypeScript + Vite
 
+## Search indexing
+
+The customer deployment publishes `public/robots.txt` and `public/sitemap.xml`.
+Only the customer-facing content pages are listed; product-detail URLs are
+omitted because the published catalogue is loaded dynamically. Route metadata
+and canonical URLs are updated in the browser, and product metadata uses the
+public product response.
+
+This project is a client-rendered Vite SPA. Vercel serves the same initial HTML
+shell for each route, so crawlers must render the JavaScript to see route and
+product metadata/content. For more reliable per-product indexing, a future
+pre-rendering or server-rendering change would be needed. No framework
+migration is part of this SEO change.
+
+After deploying, open Google Search Console, add
+`https://omkarasheet.vercel.app/` as a URL-prefix property, complete Google's
+ownership verification, submit
+`https://omkarasheet.vercel.app/sitemap.xml`, and inspect the homepage and
+important public pages. Ownership verification and indexing requests must be
+completed by the site owner; this code change does not perform them.
+
 ## Local product photography
 
 Add customer-owned product photos to `src/assets/products/` using the matching
