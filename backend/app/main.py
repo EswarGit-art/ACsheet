@@ -2986,7 +2986,7 @@ async def ai_chat(
         categories = connection.execute(
             text(
                 """
-                select name, coalesce(description, '')
+                select name, coalesce(description, '') as description
                 from public.categories
                 where is_active=true
                 order by name
@@ -3002,7 +3002,7 @@ async def ai_chat(
             text(
                 """
                 select product_name, brand, thickness, length, width, colour, price,
-                       description, is_available, is_purchasable
+                       description, stock_quantity, is_available, is_purchasable
                 from public.products
                 where is_active=true
                 order by product_name
@@ -3019,6 +3019,7 @@ async def ai_chat(
                 f"Colour: {product['colour']}" if product["colour"] is not None else "",
                 f"Price: {product['price']}" if product["price"] is not None else "Price on Request",
                 f"Available: {product['is_available']}",
+                f"Stock: {product['stock_quantity']}" if product["stock_quantity"] is not None else "",
                 f"Online Checkout: {product['is_purchasable']}",
                 f"Description: {product['description']}" if product["description"] is not None else "",
             ]
