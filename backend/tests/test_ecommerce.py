@@ -19,7 +19,7 @@ from psycopg.errors import AmbiguousParameter
 from sqlalchemy.exc import ProgrammingError
 from starlette.datastructures import Headers, UploadFile
 
-from app.api.admin_ecommerce_routes import upload_product_image
+from app.api.admin_ecommerce_routes import upload_category_image, upload_product_image
 from app.core.validation import (
     can_customer_cancel,
     canonical_options,
@@ -468,6 +468,145 @@ class EcommerceBackendTests(unittest.TestCase):
                     )
                 )
                 self.assertTrue(result["url"].endswith(expected_ext))
+
+    def test_category_image_upload_requires_admin_auth(self) -> None:
+        resp = self.client.post(
+            "/api/admin/uploads/category-image",
+            files={"file": ("cat.png", b"\x89PNG\r\n\x1a\ntest", "image/png")},
+        )
+        self.assertEqual(resp.status_code, 401)
+
+    def test_category_image_upload_validates_and_uses_supabase_storage_in_production(self) -> None:
+        storage_settings = SimpleNamespace(
+            supabase_url="https://project.supabase.co",
+            supabase_service_role_key="sb_secret_private-test-key",
+            supabase_storage_bucket="product-images",
+            app_env="production",
+        )
+        valid_cases = (
+            ("cat.jpg", "image/jpeg", b"\xff\xd8\xff\xe0jpeg-data", ".jpg"),
+            ("cat.png", "image/png", b"\x89PNG\r\n\x1a\npng-data", ".png"),
+            ("cat.webp", "image/webp", b"RIFF\x24\x00\x00\x00WEBPVP8 data", ".webp"),
+        )
+        for filename, content_type, body, expected_ext in valid_cases:
+            with self.subTest(content_type=content_type):
+                storage_client = FakeStorageClient(200)
+                upload = UploadFile(
+                    filename=filename,
+                    file=io.BytesIO(body),
+                    headers=Headers({"content-type": content_type}),
+                )
+                with (
+                    patch("app.api.admin_ecommerce_routes.get_settings", return_value=storage_settings),
+                    patch("app.api.admin_ecommerce_routes.httpx.AsyncClient", return_value=storage_client),
+                ):
+                    result = asyncio.run(upload_category_image(upload, {}))
+                self.assertEqual(result["storage_mode"], "supabase_storage")
+                self.assertTrue(
+                    result["url"].startswith(
+                        "https://project.supabase.co/storage/v1/object/public/product-images/categories/"
+                    )
+                )
+                self.assertTrue(result["url"].endswith(expected_ext))
+
+        # Invalid signature -> 422
+        spoofed = UploadFile(
+            filename="cat.png",
+            file=io.BytesIO(b"not-a-png"),
+            headers=Headers({"content-type": "image/png"}),
+        )
+        with self.assertRaises(HTTPException) as raised_sig:
+            asyncio.run(upload_category_image(spoofed, {}))
+        self.assertEqual(raised_sig.exception.status_code, 422)
+
+        # Oversized file -> 413 with bounded read
+        max_bytes = 5 * 1024 * 1024
+        read_sizes: list[int] = []
+
+        class OversizedUpload:
+            content_type = "image/png"
+
+            async def read(self, size: int = -1) -> bytes:
+                read_sizes.append(size)
+                return b"\x89PNG\r\n\x1a\n" + (b"x" * max_bytes)
+
+        with self.assertRaises(HTTPException) as raised_size:
+            asyncio.run(upload_category_image(OversizedUpload(), {}))
+        self.assertEqual(raised_size.exception.status_code, 413)
+        self.assertEqual(read_sizes, [max_bytes + 1])
+
+        # Missing storage config in production -> 503, no local disk fallback
+        unconfigured = SimpleNamespace(
+            supabase_url="",
+            supabase_service_role_key="",
+            supabase_storage_bucket="product-images",
+            app_env="production",
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            local_dir = Path(temp_dir) / "categories"
+            valid_upload = UploadFile(
+                filename="cat.png",
+                file=io.BytesIO(b"\x89PNG\r\n\x1a\npng-data"),
+                headers=Headers({"content-type": "image/png"}),
+            )
+            with (
+                patch("app.api.admin_ecommerce_routes.get_settings", return_value=unconfigured),
+                patch("app.api.admin_ecommerce_routes.LOCAL_CATEGORY_UPLOAD_DIR", local_dir),
+            ):
+                with self.assertRaises(HTTPException) as raised_cfg:
+                    asyncio.run(upload_category_image(valid_upload, {}))
+            self.assertEqual(raised_cfg.exception.status_code, 503)
+            self.assertFalse(local_dir.exists())
+
+    def test_admin_category_create_replace_and_remove_image(self) -> None:
+        saved_params: list[dict] = []
+        cat_id = "00000000-0000-0000-0000-000000000099"
+
+        def handler(sql, params):
+            if "insert into public.categories" in sql or "update public.categories" in sql:
+                saved_params.append(dict(params))
+                return FakeResult([{
+                    "id": cat_id,
+                    "name": params["name"],
+                    "slug": params["slug"],
+                    "description": params["description"],
+                    "image_url": params["image_url"],
+                    "display_order": params["display_order"],
+                    "is_active": params["is_active"],
+                }])
+            return FakeResult()
+
+        app.dependency_overrides[get_admin_profile] = lambda: {"id": "admin-1", "role": "owner"}
+        app.dependency_overrides[public_database] = lambda: FakeEngine(handler)
+        try:
+            first_url = "https://project.supabase.co/storage/v1/object/public/product-images/categories/one.png"
+            second_url = "https://project.supabase.co/storage/v1/object/public/product-images/categories/two.webp"
+
+            created = self.client.post(
+                "/api/admin/categories",
+                json={"name": "Tile Sheet", "slug": "tile-sheet", "image_url": first_url, "display_order": 1, "is_active": True},
+            )
+            self.assertEqual(created.status_code, 200)
+            self.assertEqual(created.json()["image_url"], first_url)
+
+            replaced = self.client.put(
+                f"/api/admin/categories/{cat_id}",
+                json={"name": "Tile Sheet", "slug": "tile-sheet", "image_url": second_url, "display_order": 1, "is_active": True},
+            )
+            self.assertEqual(replaced.status_code, 200)
+            self.assertEqual(replaced.json()["image_url"], second_url)
+
+            removed = self.client.put(
+                f"/api/admin/categories/{cat_id}",
+                json={"name": "Tile Sheet", "slug": "tile-sheet", "image_url": None, "display_order": 1, "is_active": True},
+            )
+            self.assertEqual(removed.status_code, 200)
+            self.assertIsNone(removed.json()["image_url"])
+        finally:
+            app.dependency_overrides.pop(get_admin_profile, None)
+            app.dependency_overrides.pop(public_database, None)
+
+        self.assertEqual([p["image_url"] for p in saved_params], [first_url, second_url, None])
 
     def test_indian_pin_validation(self) -> None:
         self.assertEqual(normalize_pin_code("625701"), "625701")

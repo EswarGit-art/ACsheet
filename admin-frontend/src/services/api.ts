@@ -171,6 +171,11 @@ export const adminApi = {
     formData.append('file', file)
     return request('/api/admin/uploads/image', { method: 'POST', body: formData }) as Promise<{ url: string; storage_mode: string }>
   },
+  uploadCategoryImage: (file: File) => {
+    const formData = new FormData()
+    formData.append('file', file)
+    return request('/api/admin/uploads/category-image', { method: 'POST', body: formData }) as Promise<{ url: string; storage_mode: string }>
+  },
   uploadPaymentQr: (file: File) => {
     const formData = new FormData()
     formData.append('file', file)

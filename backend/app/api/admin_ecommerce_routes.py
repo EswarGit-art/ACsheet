@@ -36,6 +36,7 @@ ALLOWED_IMAGE_TYPES = {
 }
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 LOCAL_UPLOAD_DIR = Path(__file__).resolve().parents[2] / "uploads" / "products"
+LOCAL_CATEGORY_UPLOAD_DIR = Path(__file__).resolve().parents[2] / "uploads" / "categories"
 LOCAL_QR_UPLOAD_DIR = Path(__file__).resolve().parents[2] / "uploads" / "business" / "payment-qr"
 
 
@@ -142,25 +143,32 @@ async def _store_admin_image(
     return {"url": f"{local_url_prefix}/{filename}", "storage_mode": "local_backend"}
 
 
+async def _read_and_validate_admin_image(
+    file: UploadFile,
+    label: str = "image",
+) -> tuple[bytes, str]:
+    content_type = (file.content_type or "").lower()
+    if content_type not in ALLOWED_IMAGE_TYPES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Only JPEG, PNG, and WebP {label}s are supported.",
+        )
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    if not data:
+        raise HTTPException(status_code=422, detail=f"Uploaded {label} is empty." if label != "image" else "Uploaded file is empty.")
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail=f"{label[:1].upper()}{label[1:]} size must not exceed 5 MB.")
+    if not _image_signature_matches(content_type, data):
+        raise HTTPException(status_code=422, detail=f"The {label} content does not match its image type.")
+    return data, content_type
+
+
 @router.post("/api/admin/uploads/image")
 async def upload_product_image(
     file: UploadFile = File(...),
     admin: dict[str, Any] = Depends(get_admin_profile),
 ) -> dict[str, str]:
-    content_type = (file.content_type or "").lower()
-    if content_type not in ALLOWED_IMAGE_TYPES:
-        raise HTTPException(
-            status_code=422,
-            detail="Only JPEG, PNG, and WebP images are supported.",
-        )
-    data = await file.read(MAX_UPLOAD_BYTES + 1)
-    if not data:
-        raise HTTPException(status_code=422, detail="Uploaded file is empty.")
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="Image size must not exceed 5 MB.")
-    if not _image_signature_matches(content_type, data):
-        raise HTTPException(status_code=422, detail="The image content does not match its image type.")
-
+    data, content_type = await _read_and_validate_admin_image(file, "image")
     return await _store_admin_image(
         data,
         content_type,
@@ -170,25 +178,27 @@ async def upload_product_image(
     )
 
 
+@router.post("/api/admin/uploads/category-image")
+async def upload_category_image(
+    file: UploadFile = File(...),
+    admin: dict[str, Any] = Depends(get_admin_profile),
+) -> dict[str, str]:
+    data, content_type = await _read_and_validate_admin_image(file, "image")
+    return await _store_admin_image(
+        data,
+        content_type,
+        "categories",
+        LOCAL_CATEGORY_UPLOAD_DIR,
+        "/uploads/categories",
+    )
+
+
 @router.post("/api/admin/uploads/payment-qr")
 async def upload_manual_upi_qr(
     file: UploadFile = File(...),
     admin: dict[str, Any] = Depends(get_admin_profile),
 ) -> dict[str, str]:
-    content_type = (file.content_type or "").lower()
-    if content_type not in ALLOWED_IMAGE_TYPES:
-        raise HTTPException(
-            status_code=422,
-            detail="Only JPEG, PNG, and WebP QR images are supported.",
-        )
-    data = await file.read(MAX_UPLOAD_BYTES + 1)
-    if not data:
-        raise HTTPException(status_code=422, detail="Uploaded QR image is empty.")
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="QR image size must not exceed 5 MB.")
-    if not _image_signature_matches(content_type, data):
-        raise HTTPException(status_code=422, detail="The QR image content does not match its image type.")
-
+    data, content_type = await _read_and_validate_admin_image(file, "QR image")
     return await _store_admin_image(
         data,
         content_type,

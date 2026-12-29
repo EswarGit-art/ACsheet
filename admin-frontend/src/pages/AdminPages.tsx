@@ -260,21 +260,85 @@ function OwnerSchemaDiagnostic() {
 
 type Category = { id: string; name: string; slug: string; description?: string; image_url?: string; display_order?: number; is_active: boolean }
 
+const ALLOWED_CATEGORY_IMAGE_TYPES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp'])
+const MAX_CATEGORY_IMAGE_BYTES = 5 * 1024 * 1024
+
 export function CategoriesPage() {
   const categories = useApi<Category[]>(() => adminApi.categories())
   const [modal, setModal] = useState(false)
   const [editing, setEditing] = useState<Category | null>(null)
+  const [categoryImageUrl, setCategoryImageUrl] = useState('')
+  const [uploadingImage, setUploadingImage] = useState(false)
+  const [uploadError, setUploadError] = useState('')
+  const [previewFailed, setPreviewFailed] = useState(false)
   const [toast, setToast] = useState('')
-  const openAdd = () => { setEditing(null); setModal(true) }
-  const openEdit = (category: Category) => { setEditing(category); setModal(true) }
+  const categoryFileInputRef = useRef<HTMLInputElement | null>(null)
+
+  const openAdd = () => {
+    setEditing(null)
+    setCategoryImageUrl('')
+    setUploadError('')
+    setPreviewFailed(false)
+    setModal(true)
+  }
+  const openEdit = (category: Category) => {
+    setEditing(category)
+    setCategoryImageUrl(category.image_url ?? '')
+    setUploadError('')
+    setPreviewFailed(false)
+    setModal(true)
+  }
+  const closeModal = () => {
+    if (uploadingImage) return
+    setModal(false)
+    setUploadError('')
+  }
+  const handleCategoryImageUpload = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+    setUploadError('')
+    if (!ALLOWED_CATEGORY_IMAGE_TYPES.has((file.type || '').toLowerCase())) {
+      setUploadError('Only JPEG, PNG, and WebP images are supported.')
+      return
+    }
+    if (file.size === 0) {
+      setUploadError('Uploaded file is empty.')
+      return
+    }
+    if (file.size > MAX_CATEGORY_IMAGE_BYTES) {
+      setUploadError('Image size must not exceed 5 MB.')
+      return
+    }
+    setUploadingImage(true)
+    try {
+      const result = await adminApi.uploadCategoryImage(file)
+      setCategoryImageUrl(result.url)
+      setPreviewFailed(false)
+      setToast(`Category image uploaded (${result.storage_mode === 'supabase_storage' ? 'Supabase Storage' : 'Backend Storage'}).`)
+    } catch (issue) {
+      const message = issue instanceof Error ? issue.message : 'Category image upload failed.'
+      setUploadError(message)
+      setToast(message)
+    } finally {
+      setUploadingImage(false)
+    }
+  }
+  const removeCategoryImage = () => {
+    setCategoryImageUrl('')
+    setUploadError('')
+    setPreviewFailed(false)
+  }
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (uploadingImage) return
     const form = new FormData(event.currentTarget)
+    const trimmedImageUrl = categoryImageUrl.trim()
     const payload = {
       name: String(form.get('name')),
       slug: String(form.get('slug')),
       description: String(form.get('description') || '') || null,
-      image_url: String(form.get('image_url') || '') || null,
+      image_url: trimmedImageUrl || null,
       display_order: Number(form.get('display_order') || 0),
       is_active: form.get('is_active') === 'on',
     }
@@ -295,11 +359,23 @@ export function CategoriesPage() {
       ) : (
         <div className="table-shell">
           <table>
-            <thead><tr><th>Order</th><th>Name</th><th>Slug</th><th>Status</th><th>Actions</th></tr></thead>
+            <thead><tr><th>Order</th><th>Image</th><th>Name</th><th>Slug</th><th>Status</th><th>Actions</th></tr></thead>
             <tbody>
               {categories.data?.map((category) => (
                 <tr key={category.id}>
                   <td>{category.display_order ?? 0}</td>
+                  <td>
+                    {category.image_url ? (
+                      <img
+                        src={resolveAssetUrl(category.image_url)}
+                        alt={category.name}
+                        style={{ width: 44, height: 34, objectFit: 'cover', border: '1px solid #ded8cd', display: 'block' }}
+                        onError={(e) => { e.currentTarget.style.display = 'none' }}
+                      />
+                    ) : (
+                      <span className="pending-note">—</span>
+                    )}
+                  </td>
                   <td><strong>{category.name}</strong></td>
                   <td>{category.slug}</td>
                   <td><span className="status-chip">{category.is_active ? 'Active' : 'Inactive'}</span></td>
@@ -324,15 +400,72 @@ export function CategoriesPage() {
           </table>
         </div>
       )}
-      <Modal open={modal} title={editing ? 'Edit category' : 'Add category'} onClose={() => setModal(false)}>
+      <Modal open={modal} title={editing ? 'Edit category' : 'Add category'} onClose={closeModal}>
         <form className="admin-form" onSubmit={submit}>
           <label>Category name<input name="name" required defaultValue={editing?.name ?? ''} /></label>
           <label>Slug<input name="slug" required defaultValue={editing?.slug ?? ''} /></label>
           <label>Display order<input name="display_order" type="number" defaultValue={editing?.display_order ?? 0} /></label>
-          <label>Image URL<input name="image_url" defaultValue={editing?.image_url ?? ''} /></label>
+          <label>
+            Image URL (optional)
+            <input
+              name="image_url"
+              value={categoryImageUrl}
+              onChange={(event) => {
+                setCategoryImageUrl(event.target.value)
+                setPreviewFailed(false)
+              }}
+              placeholder="Upload below or paste image URL"
+              disabled={uploadingImage}
+            />
+          </label>
+          <div className="wide">
+            <label style={{ display: 'block', marginBottom: 6 }}>
+              Upload Category Image (JPEG / PNG / WebP, max 5 MB)
+              <input
+                ref={categoryFileInputRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                onChange={handleCategoryImageUpload}
+                disabled={uploadingImage}
+              />
+            </label>
+            {uploadingImage ? <p className="pending-note" role="status">Uploading category image...</p> : null}
+            {uploadError ? <p className="error-text" role="alert">{uploadError}</p> : null}
+            {categoryImageUrl.trim() ? (
+              <div style={{ marginTop: 10 }}>
+                <div className="image-preview">
+                  {previewFailed ? (
+                    <p className="pending-note" style={{ padding: 16 }}>Preview unavailable for this image URL.</p>
+                  ) : (
+                    <img
+                      src={resolveAssetUrl(categoryImageUrl.trim())}
+                      alt="Category preview"
+                      onError={() => setPreviewFailed(true)}
+                    />
+                  )}
+                </div>
+                <div className="row-actions" style={{ marginTop: 8 }}>
+                  <button
+                    type="button"
+                    disabled={uploadingImage}
+                    onClick={() => categoryFileInputRef.current?.click()}
+                  >
+                    Replace image
+                  </button>
+                  <button
+                    type="button"
+                    disabled={uploadingImage}
+                    onClick={removeCategoryImage}
+                  >
+                    Remove image
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          </div>
           <label className="wide">Description<textarea name="description" rows={4} defaultValue={editing?.description ?? ''} /></label>
           <label className="wide toggle-row"><span><strong>Active</strong><small>Allow public catalogue visibility</small></span><input name="is_active" type="checkbox" defaultChecked={editing?.is_active ?? true} /></label>
-          <div className="form-actions wide"><button className="secondary-button" type="button" onClick={() => setModal(false)}>Cancel</button><button className="copper-button" type="submit">Save category</button></div>
+          <div className="form-actions wide"><button className="secondary-button" type="button" onClick={closeModal} disabled={uploadingImage}>Cancel</button><button className="copper-button" type="submit" disabled={uploadingImage}>{uploadingImage ? 'Uploading...' : 'Save category'}</button></div>
         </form>
       </Modal>
       <Toast message={toast} />
