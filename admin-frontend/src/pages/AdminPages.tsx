@@ -144,7 +144,7 @@ export function DashboardPage() {
                     <tbody>
                       {d.recent_orders.map((order) => (
                         <tr key={order.id}>
-                          <td><strong>{order.order_number}</strong></td>
+                          <td><Link to={`/admin/orders?inspect=${encodeURIComponent(order.id)}`}><strong>{order.order_number}</strong></Link></td>
                           <td>{order.customer_name}</td>
                           <td>₹{Number(order.total_amount).toLocaleString('en-IN')}</td>
                           <td><span className="status-chip">{order.status_label || ORDER_STATUS_LABELS[order.status] || order.status}</span></td>
@@ -908,25 +908,88 @@ type OrderDetail = {
   payment_method: string | null
   delivery_method: string
   delivery_address_snapshot?: Record<string, string | boolean | null>
+  expected_delivery_date?: string | null
+  delivery_info?: string | null
+  cancellation_reason?: string | null
+  cancelled_at?: string | null
   customer_name: string
   customer_phone?: string
   customer_email?: string
   notes?: string
   items: Array<{ id: string; product_name: string; quantity: number; unit_price: number; total_price: number; selected_options?: Record<string, string> }>
   status_history: Array<{ id: string; status: string; status_label: string; note?: string; actor_type: string; created_at: string }>
-  payments: Array<{ id: string; provider: string; payment_method: string; gateway_order_id?: string; gateway_payment_id?: string; amount: number; status: string; collected_at?: string }>
+  payments: Array<{
+    id: string
+    provider: string
+    payment_method: string
+    gateway_order_id?: string | null
+    gateway_payment_id?: string | null
+    amount: number
+    status: string
+    collected_at?: string | null
+    utr_reference?: string | null
+    manual_verification_status?: string
+    manual_reviewed_by?: string | null
+    manual_reviewed_at?: string | null
+    manual_review_note?: string | null
+  }>
 }
 
 export function OrdersPage() {
   const orders = useApi<Order[]>(() => adminApi.orders())
+  const [searchParams, setSearchParams] = useSearchParams()
   const [detail, setDetail] = useState<OrderDetail | null>(null)
+  const [reviewingPaymentId, setReviewingPaymentId] = useState('')
+  const [reviewNote, setReviewNote] = useState('')
   const [toast, setToast] = useState('')
+  const inspectParam = searchParams.get('inspect')
 
   const openDetail = async (id: string) => {
     try {
+      setReviewNote('')
       setDetail(await adminApi.orderDetail(id))
     } catch (issue) {
       setToast(issue instanceof Error ? issue.message : 'Could not load order details.')
+    }
+  }
+
+  useEffect(() => {
+    if (!inspectParam) return
+    let active = true
+    adminApi.orderDetail(inspectParam)
+      .then((data) => {
+        if (active) {
+          setReviewNote('')
+          setDetail(data)
+        }
+      })
+      .catch((issue) => {
+        if (active) setToast(issue instanceof Error ? issue.message : 'Could not load order details.')
+      })
+      .finally(() => {
+        if (active) {
+          const next = new URLSearchParams(searchParams)
+          next.delete('inspect')
+          setSearchParams(next, { replace: true })
+        }
+      })
+    return () => { active = false }
+  }, [inspectParam, searchParams, setSearchParams])
+
+  const reviewManualPayment = async (paymentId: string, orderNumber: string, decision: 'verified' | 'rejected') => {
+    const label = decision === 'verified' ? 'Verify' : 'Reject'
+    if (!window.confirm(`${label} the Manual UPI reference for order ${orderNumber}?`)) return
+    setReviewingPaymentId(paymentId)
+    try {
+      await adminApi.reviewManualPayment(paymentId, decision, reviewNote.trim() || undefined)
+      setToast(decision === 'verified' ? 'Manual UPI payment verified and order marked paid.' : 'Manual UPI reference rejected; order remains unpaid.')
+      setReviewNote('')
+      orders.reload()
+      if (detail) await openDetail(detail.id)
+    } catch (issue) {
+      setToast(issue instanceof Error ? issue.message : 'Manual UPI review failed.')
+    } finally {
+      setReviewingPaymentId('')
     }
   }
 
@@ -1022,23 +1085,55 @@ export function OrdersPage() {
 
             <div>
               <p className="eyebrow">Payments ({detail.payment_method || 'Not recorded'})</p>
+              {detail.notes ? <p className="pending-note" style={{ marginBottom: 8 }}><strong>Order notes:</strong> {detail.notes}</p> : null}
+              {detail.expected_delivery_date ? <p className="pending-note" style={{ marginBottom: 8 }}><strong>Expected delivery date:</strong> {new Date(detail.expected_delivery_date).toLocaleDateString()}</p> : null}
+              {detail.delivery_info ? <p className="pending-note" style={{ marginBottom: 8 }}><strong>Delivery info:</strong> {detail.delivery_info}</p> : null}
+              {detail.cancellation_reason ? <p className="form-error" style={{ marginBottom: 8 }}><strong>Cancelled:</strong> {detail.cancellation_reason}</p> : null}
+              {detail.payments.length === 0 ? <p className="pending-note">No payment records linked to this order.</p> : null}
               {detail.payments.map((p) => (
                 <div key={p.id} style={{ border: '1px solid #ded8cd', padding: 10, marginTop: 6 }}>
                   <strong>{p.provider.toUpperCase()} / {p.payment_method}</strong> — Status: <span className="status-chip">{p.status}</span> — ₹{Number(p.amount).toLocaleString('en-IN')}
                   {p.gateway_payment_id ? <div style={{ fontSize: 11, marginTop: 4 }}>Gateway Payment ID: {p.gateway_payment_id}</div> : null}
+                  {p.utr_reference ? <div style={{ fontSize: 12, marginTop: 4 }}>UTR / Reference: <code>{p.utr_reference}</code></div> : null}
+                  {p.manual_verification_status && p.manual_verification_status !== 'not_applicable' ? (
+                    <div style={{ fontSize: 12, marginTop: 4 }}>
+                      Manual Review: <span className="status-chip">{p.manual_verification_status}</span>
+                      {p.manual_reviewed_at ? ` · ${new Date(p.manual_reviewed_at).toLocaleString()}` : ''}
+                      {p.manual_review_note ? ` · ${p.manual_review_note}` : ''}
+                    </div>
+                  ) : null}
+                  {p.provider === 'manual' && p.payment_method === 'upi' && p.manual_verification_status === 'pending' && detail.status !== 'cancelled' ? (
+                    <div style={{ marginTop: 10, display: 'grid', gap: 8 }}>
+                      <input
+                        type="text"
+                        maxLength={400}
+                        value={reviewNote}
+                        onChange={(event) => setReviewNote(event.target.value)}
+                        placeholder="Optional review note"
+                      />
+                      <div className="row-actions">
+                        <button type="button" disabled={reviewingPaymentId !== ''} onClick={() => void reviewManualPayment(p.id, detail.order_number, 'verified')}>
+                          {reviewingPaymentId === p.id ? 'Saving…' : 'Verify Manual UPI'}
+                        </button>
+                        <button type="button" disabled={reviewingPaymentId !== ''} onClick={() => void reviewManualPayment(p.id, detail.order_number, 'rejected')}>
+                          Reject Reference
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
               ))}
-              {detail.payment_method === 'cod' && detail.payment_status !== 'paid' && detail.status !== 'cancelled' ? (
+              {(detail.payment_method === 'cod' || detail.payment_method === 'pay_at_shop') && detail.payment_status !== 'paid' && detail.status !== 'cancelled' ? (
                 <button className="copper-button" style={{ marginTop: 10 }} type="button" onClick={async () => {
                   try {
                     await adminApi.collectCod(detail.id)
-                    setToast('COD collection recorded.')
+                    setToast(detail.payment_method === 'pay_at_shop' ? 'Pay at Shop collection recorded.' : 'COD collection recorded.')
                     orders.reload()
                     await openDetail(detail.id)
                   } catch (issue) {
-                    setToast(issue instanceof Error ? issue.message : 'Could not record COD collection.')
+                    setToast(issue instanceof Error ? issue.message : 'Could not record payment collection.')
                   }
-                }}>Record COD Payment Collected</button>
+                }}>{detail.payment_method === 'pay_at_shop' ? 'Record Pay at Shop Collected' : 'Record COD Payment Collected'}</button>
               ) : null}
             </div>
 
@@ -1083,14 +1178,20 @@ export function PaymentsPage() {
   const payments = useApi<PaymentRecord[]>(() => adminApi.payments())
   const [toast, setToast] = useState('')
   const [reviewingPaymentId, setReviewingPaymentId] = useState('')
+  const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({})
 
   const reviewManualPayment = async (payment: PaymentRecord, decision: 'verified' | 'rejected') => {
     const action = decision === 'verified' ? 'verify' : 'reject'
     if (!window.confirm(`${action === 'verify' ? 'Verify' : 'Reject'} the Manual UPI reference for order ${payment.order_number}?`)) return
     setReviewingPaymentId(payment.id)
     try {
-      await adminApi.reviewManualPayment(payment.id, decision)
+      await adminApi.reviewManualPayment(payment.id, decision, reviewNotes[payment.id]?.trim() || undefined)
       setToast(decision === 'verified' ? 'Manual UPI payment verified and order marked paid.' : 'Manual UPI reference rejected; order remains unpaid.')
+      setReviewNotes((current) => {
+        const next = { ...current }
+        delete next[payment.id]
+        return next
+      })
       payments.reload()
     } catch (issue) {
       setToast(issue instanceof Error ? issue.message : 'Manual UPI review failed.')
@@ -1117,16 +1218,29 @@ export function PaymentsPage() {
                   <td>₹{Number(p.amount).toLocaleString('en-IN')}</td>
                   <td><span className="status-chip">{p.status}</span></td>
                   <td>{p.manual_verification_status === 'not_applicable' ? '—' : p.manual_verification_status || '—'}</td>
-                  <td>{p.manual_reviewed_by_name || (p.manual_reviewed_at ? new Date(p.manual_reviewed_at).toLocaleString() : '—')}</td>
+                  <td>
+                    {p.manual_reviewed_by_name ? <div>{p.manual_reviewed_by_name}</div> : null}
+                    {p.manual_reviewed_at ? <small>{new Date(p.manual_reviewed_at).toLocaleString()}</small> : (!p.manual_reviewed_by_name ? '—' : null)}
+                  </td>
                   <td>
                     {p.provider === 'manual' && p.payment_method === 'upi' && p.manual_verification_status === 'pending' ? (
-                      <div className="row-actions">
-                        <button type="button" disabled={reviewingPaymentId !== ''} onClick={() => void reviewManualPayment(p, 'verified')}>
-                          {reviewingPaymentId === p.id ? 'Saving…' : 'Verify'}
-                        </button>
-                        <button type="button" disabled={reviewingPaymentId !== ''} onClick={() => void reviewManualPayment(p, 'rejected')}>
-                          Reject
-                        </button>
+                      <div style={{ display: 'grid', gap: 6 }}>
+                        <input
+                          type="text"
+                          maxLength={400}
+                          aria-label={`Review note for order ${p.order_number}`}
+                          value={reviewNotes[p.id] ?? ''}
+                          onChange={(event) => setReviewNotes((current) => ({ ...current, [p.id]: event.target.value }))}
+                          placeholder="Optional note"
+                        />
+                        <div className="row-actions">
+                          <button type="button" disabled={reviewingPaymentId !== ''} onClick={() => void reviewManualPayment(p, 'verified')}>
+                            {reviewingPaymentId === p.id ? 'Saving…' : 'Verify'}
+                          </button>
+                          <button type="button" disabled={reviewingPaymentId !== ''} onClick={() => void reviewManualPayment(p, 'rejected')}>
+                            Reject
+                          </button>
+                        </div>
                       </div>
                     ) : p.manual_review_note || p.refund_status !== 'none' ? (
                       <span>{p.manual_review_note || p.refund_status}</span>
