@@ -1178,8 +1178,14 @@ def list_public_products(
 
 @app.get("/api/products/{product_id}")
 def get_public_product(product_id: str, db: Engine | None = Depends(optional_database)) -> dict[str, Any]:
+    from app.core.validation import validate_uuid
+
     if db is None:
         raise HTTPException(status_code=503, detail="Database integration pending.")
+    try:
+        validate_uuid(product_id, "product_id")
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found.")
     with db.connect() as connection:
         row = connection.execute(
             text(
@@ -1802,7 +1808,7 @@ def list_customers(
 class InventoryMovementPayload(BaseModel):
     product_id: str
     movement_type: str
-    quantity: int = Field(gt=0)
+    quantity: int = Field(ge=0)
     reason: str | None = None
 
 
@@ -1856,8 +1862,16 @@ def create_inventory_movement(
     db: Engine = Depends(public_database),
     admin: dict[str, Any] = Depends(get_admin_profile),
 ) -> dict[str, Any]:
+    from app.core.validation import validate_uuid
+
     if payload.movement_type not in {"stock_in", "stock_out", "adjustment"}:
         raise HTTPException(status_code=422, detail="Unsupported movement type.")
+    if payload.movement_type in {"stock_in", "stock_out"} and payload.quantity <= 0:
+        raise HTTPException(status_code=422, detail="Quantity must be greater than zero for stock in/out movements.")
+    try:
+        validate_uuid(payload.product_id, "product_id")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     try:
         with db.begin() as connection:
             product = connection.execute(

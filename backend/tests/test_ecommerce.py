@@ -945,6 +945,143 @@ class EcommerceBackendTests(unittest.TestCase):
             products_query,
         )
 
+    def test_public_product_invalid_uuid_returns_404(self) -> None:
+        with patch("app.main.engine", FakeProductDetailEngine(FakeProductDetailConnection({}, [], []))):
+            response = self.client.get("/api/products/not-a-uuid")
+        self.assertEqual(response.status_code, 404)
+
+    def test_inventory_movement_validation_and_zero_adjustment(self) -> None:
+        from app.main import get_admin_profile as main_admin_profile
+        from app.core.runtime import get_admin_profile as rt_admin_profile
+
+        admin = {"id": "11111111-1111-1111-1111-111111111111", "role": "owner", "full_name": "Owner", "is_active": True}
+
+        class FakeInvConn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return None
+
+            def execute(self, statement, params=None):
+                q = " ".join(str(statement).split()).lower()
+                if "select id::text, stock_quantity from public.products" in q:
+                    return FakeResult(rows=[{"id": params["id"], "stock_quantity": 10}])
+                if "insert into public.inventory_movements" in q:
+                    return FakeResult(rows=[{
+                        "id": "mov-1",
+                        "product_id": params["product_id"],
+                        "movement_type": params["movement_type"],
+                        "quantity": params["quantity"],
+                        "previous_quantity": params["previous_quantity"],
+                        "new_quantity": params["new_quantity"],
+                        "reason": params["reason"],
+                        "created_at": "2026-12-29T10:00:00Z",
+                    }])
+                if "information_schema.triggers" in q:
+                    return FakeResult(scalar=False)
+                if "update public.products" in q:
+                    return FakeResult()
+                raise AssertionError(f"Unexpected query: {q}")
+
+        class FakeInvEngine:
+            def begin(self):
+                return FakeInvConn()
+
+        app.dependency_overrides[main_admin_profile] = lambda: admin
+        app.dependency_overrides[rt_admin_profile] = lambda: admin
+        try:
+            with patch("app.main.engine", FakeInvEngine()):
+                bad_in = self.client.post(
+                    "/api/admin/inventory/movements",
+                    json={
+                        "product_id": "22222222-2222-2222-2222-222222222222",
+                        "movement_type": "stock_in",
+                        "quantity": 0,
+                        "reason": "invalid zero",
+                    },
+                )
+                self.assertEqual(bad_in.status_code, 422)
+
+                bad_uuid = self.client.post(
+                    "/api/admin/inventory/movements",
+                    json={
+                        "product_id": "not-a-uuid",
+                        "movement_type": "adjustment",
+                        "quantity": 0,
+                        "reason": "invalid id",
+                    },
+                )
+                self.assertEqual(bad_uuid.status_code, 422)
+
+                adj_zero = self.client.post(
+                    "/api/admin/inventory/movements",
+                    json={
+                        "product_id": "22222222-2222-2222-2222-222222222222",
+                        "movement_type": "adjustment",
+                        "quantity": 0,
+                        "reason": "out of stock audit",
+                    },
+                )
+                self.assertEqual(adj_zero.status_code, 200, adj_zero.text)
+                self.assertEqual(adj_zero.json()["new_quantity"], 0)
+        finally:
+            app.dependency_overrides.clear()
+
+    def test_admin_order_status_blocks_reopening_cancelled_and_cancelling_delivered(self) -> None:
+        from app.main import get_admin_profile as main_admin_profile
+        from app.core.runtime import get_admin_profile as rt_admin_profile
+
+        admin = {"id": "11111111-1111-1111-1111-111111111111", "role": "owner", "full_name": "Owner", "is_active": True}
+
+        class FakeOrderConn:
+            def __init__(self, current_status: str) -> None:
+                self.current_status = current_status
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return None
+
+            def execute(self, statement, params=None):
+                q = " ".join(str(statement).split()).lower()
+                if "from public.orders" in q and "for update" in q:
+                    return FakeResult(rows=[{
+                        "id": params["oid"],
+                        "order_number": "ORD-TEST-1",
+                        "status": self.current_status,
+                        "payment_status": "pending",
+                        "payment_method": "cod",
+                    }])
+                raise AssertionError(f"Unexpected query: {q}")
+
+        class FakeOrderEngine:
+            def __init__(self, current_status: str) -> None:
+                self.current_status = current_status
+
+            def begin(self):
+                return FakeOrderConn(self.current_status)
+
+        app.dependency_overrides[main_admin_profile] = lambda: admin
+        app.dependency_overrides[rt_admin_profile] = lambda: admin
+        try:
+            with patch("app.api.admin_ecommerce_routes.require_configured_engine", return_value=FakeOrderEngine("cancelled")):
+                reopen = self.client.patch(
+                    "/api/admin/orders/33333333-3333-3333-3333-333333333333/status",
+                    json={"status": "confirmed"},
+                )
+                self.assertEqual(reopen.status_code, 409)
+
+            with patch("app.api.admin_ecommerce_routes.require_configured_engine", return_value=FakeOrderEngine("delivered")):
+                cancel_del = self.client.patch(
+                    "/api/admin/orders/33333333-3333-3333-3333-333333333333/status",
+                    json={"status": "cancelled"},
+                )
+                self.assertEqual(cancel_del.status_code, 409)
+        finally:
+            app.dependency_overrides.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

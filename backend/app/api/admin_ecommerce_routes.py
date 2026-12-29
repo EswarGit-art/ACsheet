@@ -503,6 +503,17 @@ def admin_update_order_status(
         if existing is None:
             raise HTTPException(status_code=404, detail="Order not found.")
 
+        if existing["status"] == "cancelled" and payload.status != "cancelled":
+            raise HTTPException(
+                status_code=409,
+                detail="Cancelled orders cannot be reopened because inventory has already been restored.",
+            )
+        if existing["status"] in {"delivered", "completed"} and payload.status == "cancelled":
+            raise HTTPException(
+                status_code=409,
+                detail="Delivered orders cannot be cancelled online.",
+            )
+
         next_payment_status = payload.payment_status or existing["payment_status"]
         if (
             existing["payment_method"] == "manual_upi"
@@ -537,9 +548,6 @@ def admin_update_order_status(
                     status_code=422,
                     detail="Online payment status cannot be manually marked as paid without a verified payment gateway transaction.",
                 )
-
-        if payload.payment_method if hasattr(payload, "payment_method") else False:
-            pass
 
         row = connection.execute(
             text(
