@@ -323,7 +323,7 @@ class EcommerceBackendTests(unittest.TestCase):
         storage_client = FakeStorageClient(403)
         upload = UploadFile(
             filename="roofing.png",
-            file=io.BytesIO(b"image-bytes"),
+            file=io.BytesIO(b"\x89PNG\r\n\x1a\nimage-bytes"),
             headers=Headers({"content-type": "image/png"}),
         )
 
@@ -353,7 +353,7 @@ class EcommerceBackendTests(unittest.TestCase):
         )
         upload = UploadFile(
             filename="roofing.png",
-            file=io.BytesIO(b"image-bytes"),
+            file=io.BytesIO(b"\x89PNG\r\n\x1a\nimage-bytes"),
             headers=Headers({"content-type": "image/png"}),
         )
 
@@ -378,7 +378,7 @@ class EcommerceBackendTests(unittest.TestCase):
         )
         upload = UploadFile(
             filename="roofing.png",
-            file=io.BytesIO(b"image-bytes"),
+            file=io.BytesIO(b"\x89PNG\r\n\x1a\nimage-bytes"),
             headers=Headers({"content-type": "image/png"}),
         )
 
@@ -392,6 +392,82 @@ class EcommerceBackendTests(unittest.TestCase):
 
             self.assertEqual(result["storage_mode"], "local_backend")
             self.assertTrue((local_upload_dir / Path(result["url"]).name).is_file())
+
+    def test_product_image_upload_rejects_oversized_file_with_bounded_read(self) -> None:
+        max_bytes = 5 * 1024 * 1024
+        read_sizes: list[int | None] = []
+
+        class BoundedUploadFile:
+            content_type = "image/png"
+
+            async def read(self, size: int = -1) -> bytes:
+                read_sizes.append(size)
+                return b"\x89PNG\r\n\x1a\n" + (b"x" * max_bytes)
+
+        with self.assertRaises(HTTPException) as raised:
+            asyncio.run(upload_product_image(BoundedUploadFile(), {}))
+
+        self.assertEqual(raised.exception.status_code, 413)
+        self.assertEqual(read_sizes, [max_bytes + 1])
+
+    def test_product_image_upload_rejects_invalid_signatures(self) -> None:
+        cases = (
+            ("roofing.jpg", "image/jpeg", b"not-a-jpeg"),
+            ("roofing.jpg", "image/jpg", b"not-a-jpeg"),
+            ("roofing.png", "image/png", b"not-a-png"),
+            ("roofing.webp", "image/webp", b"RIFF0000XXXX"),
+            ("roofing.webp", "image/webp", b"short"),
+        )
+        for filename, content_type, body in cases:
+            with self.subTest(content_type=content_type, body=body):
+                upload = UploadFile(
+                    filename=filename,
+                    file=io.BytesIO(body),
+                    headers=Headers({"content-type": content_type}),
+                )
+                with self.assertRaises(HTTPException) as raised:
+                    asyncio.run(upload_product_image(upload, {}))
+                self.assertEqual(raised.exception.status_code, 422)
+                self.assertEqual(
+                    raised.exception.detail,
+                    "The image content does not match its image type.",
+                )
+
+    def test_product_image_upload_accepts_valid_supported_formats_in_production(self) -> None:
+        storage_settings = SimpleNamespace(
+            supabase_url="https://project.supabase.co",
+            supabase_service_role_key="sb_secret_private-test-key",
+            supabase_storage_bucket="product-images",
+            app_env="production",
+        )
+        cases = (
+            ("roofing.jpg", "image/jpeg", b"\xff\xd8\xff\xe0test-jpeg", ".jpg"),
+            ("roofing.jpg", "image/jpg", b"\xff\xd8\xff\xe0test-jpg", ".jpg"),
+            ("roofing.png", "image/png", b"\x89PNG\r\n\x1a\ntest-png", ".png"),
+            ("roofing.webp", "image/webp", b"RIFF\x24\x00\x00\x00WEBPVP8 test", ".webp"),
+        )
+        for filename, content_type, body, expected_ext in cases:
+            with self.subTest(content_type=content_type):
+                storage_client = FakeStorageClient(200)
+                upload = UploadFile(
+                    filename=filename,
+                    file=io.BytesIO(body),
+                    headers=Headers({"content-type": content_type}),
+                )
+                with (
+                    patch("app.api.admin_ecommerce_routes.get_settings", return_value=storage_settings),
+                    patch("app.api.admin_ecommerce_routes.httpx.AsyncClient", return_value=storage_client),
+                ):
+                    result = asyncio.run(upload_product_image(upload, {}))
+
+                self.assertEqual(set(result.keys()), {"url", "storage_mode"})
+                self.assertEqual(result["storage_mode"], "supabase_storage")
+                self.assertTrue(
+                    result["url"].startswith(
+                        "https://project.supabase.co/storage/v1/object/public/product-images/products/"
+                    )
+                )
+                self.assertTrue(result["url"].endswith(expected_ext))
 
     def test_indian_pin_validation(self) -> None:
         self.assertEqual(normalize_pin_code("625701"), "625701")

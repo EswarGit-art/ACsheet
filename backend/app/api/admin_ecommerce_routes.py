@@ -153,11 +153,13 @@ async def upload_product_image(
             status_code=422,
             detail="Only JPEG, PNG, and WebP images are supported.",
         )
-    data = await file.read()
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
     if not data:
         raise HTTPException(status_code=422, detail="Uploaded file is empty.")
     if len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="Image size must not exceed 5 MB.")
+    if not _image_signature_matches(content_type, data):
+        raise HTTPException(status_code=422, detail="The image content does not match its image type.")
 
     return await _store_admin_image(
         data,
