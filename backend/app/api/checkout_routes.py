@@ -218,8 +218,8 @@ def validate_guest_cart(
             prod = connection.execute(
                 text(
                     """
-                    select id::text, product_name, slug, brand, price, stock_quantity,
-                           is_active, is_available, is_purchasable, image_url, unit,
+                    select p.id::text, p.product_name, p.slug, p.brand, p.price, p.stock_quantity,
+                           p.is_active, p.is_available, p.is_purchasable, p.image_url, p.unit,
                            c.name as category_name
                     from public.products p
                     left join public.categories c on c.id = p.category_id

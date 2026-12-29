@@ -159,6 +159,23 @@ class _Conn:
             return StatefulResult([c])
 
         if "from public.products p" in sql and "where p.id =" in sql:
+            if "left join public.categories c" in sql:
+                required_columns = (
+                    "p.id::text",
+                    "p.product_name",
+                    "p.slug",
+                    "p.brand",
+                    "p.price",
+                    "p.stock_quantity",
+                    "p.is_active",
+                    "p.is_available",
+                    "p.is_purchasable",
+                    "p.image_url",
+                    "p.unit",
+                    "c.name as category_name",
+                )
+                if not all(column in sql for column in required_columns):
+                    raise AssertionError("Cart validation must qualify joined product columns.")
             prod = self.db.products.get(p.get("pid"))
             return StatefulResult([prod] if prod else [])
 
@@ -401,6 +418,49 @@ class GuestE2EWorkflowTests(unittest.TestCase):
                 return Resp()
 
         return FakeClient()
+
+    def test_guest_cart_validation_returns_current_product_price(self) -> None:
+        db = InMemoryEcommerceDB()
+        with patch("app.main.engine", db):
+            response = self.client.post(
+                "/api/guest/cart/validate",
+                json={"items": [{"product_id": db.prod_id, "quantity": 1}]},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["items"][0]["product_id"], db.prod_id)
+        self.assertEqual(body["items"][0]["unit_price"], 1000.0)
+        self.assertTrue(body["items"][0]["can_checkout"])
+        self.assertEqual(body["subtotal"], 1000.0)
+
+    def test_guest_cart_validation_reports_insufficient_stock(self) -> None:
+        db = InMemoryEcommerceDB()
+        db.products[db.prod_id]["stock_quantity"] = 1
+        with patch("app.main.engine", db):
+            response = self.client.post(
+                "/api/guest/cart/validate",
+                json={"items": [{"product_id": db.prod_id, "quantity": 2}]},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        item = response.json()["items"][0]
+        self.assertFalse(item["can_checkout"])
+        self.assertEqual(item["issue"], "Only 1 units available for Tata Durashine 0.45mm Sheet.")
+        self.assertEqual(response.json()["subtotal"], 0.0)
+
+    def test_guest_cart_validation_omits_unavailable_product(self) -> None:
+        db = InMemoryEcommerceDB()
+        db.products[db.prod_id]["is_available"] = False
+        with patch("app.main.engine", db):
+            response = self.client.post(
+                "/api/guest/cart/validate",
+                json={"items": [{"product_id": db.prod_id, "quantity": 1}]},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["items"], [])
+        self.assertEqual(response.json()["warnings"], ["One item in your cart is no longer available."])
 
     def test_guest_cart_checkout_token_security_lookup_cancellation_and_admin(self) -> None:
         db = InMemoryEcommerceDB()
