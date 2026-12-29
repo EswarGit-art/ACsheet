@@ -1016,7 +1016,9 @@ async def get_customer_order_detail(
                        delivery_charge, tax_amount, discount_amount,
                        total_amount, status, payment_status, payment_method,
                        delivery_method, delivery_address_snapshot, notes,
-                       cancellation_reason, cancelled_at, created_at, updated_at
+                       cancellation_reason, cancelled_at,
+                       expected_delivery_date, delivery_info,
+                       created_at, updated_at
                 from public.orders
                 where id = cast(:oid as uuid)
                   and customer_id = cast(:cid as uuid)
@@ -1060,7 +1062,9 @@ async def get_customer_order_detail(
                 """
                 select id::text, provider, payment_method, gateway_order_id,
                        gateway_payment_id, amount, currency, status,
-                       refund_status, refund_reference, collected_at, created_at
+                       refund_status, refund_reference, collected_at,
+                       utr_reference, manual_verification_status, manual_reviewed_at,
+                       created_at
                 from public.payments
                 where order_id = cast(:oid as uuid)
                 order by created_at desc
