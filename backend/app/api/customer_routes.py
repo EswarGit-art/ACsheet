@@ -803,6 +803,13 @@ async def update_cart_item(
                 {"item_id": item_id},
             )
         else:
+            if not existing["is_active"] or not existing["is_available"]:
+                raise HTTPException(status_code=404, detail="Product is unavailable.")
+            if not existing["is_purchasable"] or existing["price"] is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail="This product is Price on Request. Please submit a quotation request instead.",
+                )
             stock = int(existing["stock_quantity"] or 0)
             if payload.quantity > stock:
                 raise HTTPException(

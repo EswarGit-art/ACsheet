@@ -313,13 +313,29 @@ class _Conn:
         if "from public.payments where order_id" in sql:
             rows = [pay for pay in self.db.payments if pay["order_id"] == p["oid"]]
             if "for update" in sql:
-                rows = [
-                    pay for pay in rows
-                    if pay["provider"] in {"cod", "manual"}
-                    and pay["payment_method"] in {"cod", "pay_at_shop"}
-                ]
+                if "provider = 'razorpay'" in sql:
+                    rows = [pay for pay in rows if pay["provider"] == "razorpay"]
+                else:
+                    rows = [
+                        pay for pay in rows
+                        if pay["provider"] in {"cod", "manual"}
+                        and pay["payment_method"] in {"cod", "pay_at_shop"}
+                    ]
                 return StatefulResult(rows[:1])
             return StatefulResult(rows)
+
+        if "from public.payments p" in sql and "where p.gateway_order_id = :rz_oid" in sql:
+            pay = next((x for x in self.db.payments if x.get("gateway_order_id") == p["rz_oid"]), None)
+            if pay is None:
+                return StatefulResult([])
+            order = self.db.orders[pay["order_id"]]
+            return StatefulResult([{
+                "id": pay["id"],
+                "order_id": pay["order_id"],
+                "status": pay["status"],
+                "total_amount": order["total_amount"],
+                "order_status": order["status"],
+            }])
 
         if "from public.payments p left join public.admin_profiles collector" in sql:
             rows = [pay for pay in self.db.payments if pay["order_id"] == p["oid"]]
@@ -384,7 +400,10 @@ class _Conn:
                 if pay is None or pay["status"] == "paid":
                     return StatefulResult([])
                 pay["status"] = "paid"
-                pay["collected_by"] = p["aid"]
+                if "aid" in p:
+                    pay["collected_by"] = p["aid"]
+                if "rz_pid" in p:
+                    pay["gateway_payment_id"] = p["rz_pid"]
                 pay["collected_at"] = "2026-12-29T13:00:00Z"
                 meta = json.loads(p["meta"]) if "meta" in p else {}
                 pay["metadata"] = {**(pay.get("metadata") or {}), **meta}
@@ -417,7 +436,13 @@ class GuestE2EWorkflowTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.client = TestClient(app)
 
-    def _mock_client(self, admin_uid: str = "", razorpay_amount_paise: int = 0):
+    def _mock_client(
+        self,
+        admin_uid: str = "",
+        razorpay_amount_paise: int = 0,
+        razorpay_order_id: str = "order_rzp_123",
+        razorpay_currency: str = "INR",
+    ):
         class FakeClient:
             async def __aenter__(self):
                 return self
@@ -431,7 +456,14 @@ class GuestE2EWorkflowTests(unittest.TestCase):
 
                     def json(self):
                         if "api.razorpay.com/v1/payments/" in url:
-                            return {"id": "pay_test_123", "status": "captured", "amount": razorpay_amount_paise, "method": "card"}
+                            return {
+                                "id": "pay_test_123",
+                                "order_id": razorpay_order_id,
+                                "status": "captured",
+                                "amount": razorpay_amount_paise,
+                                "currency": razorpay_currency,
+                                "method": "card",
+                            }
                         return {"id": admin_uid, "email": "owner@omkara.example", "app_metadata": {}}
 
                 return Resp()
@@ -790,6 +822,242 @@ class GuestE2EWorkflowTests(unittest.TestCase):
             self.assertEqual(db.payments[0]["status"], "pending")
             self.assertEqual(db.payments[0]["manual_reviewed_by"], db.admin_id)
             self.assertEqual(db.payments[0]["manual_review_note"], "Reference not found in bank statement.")
+
+    def test_razorpay_verify_rejects_mismatched_order_currency_and_cancelled_order(self) -> None:
+        db = InMemoryEcommerceDB()
+        with (
+            patch("app.main.settings.supabase_url", "https://example.invalid"),
+            patch("app.main.settings.supabase_anon_key", "anon-key"),
+            patch("app.main.settings.razorpay_key_id", "rzp_test_key"),
+            patch("app.main.settings.razorpay_key_secret", "rzp_test_secret"),
+            patch("app.main.engine", db),
+        ):
+            with patch("app.main.httpx.AsyncClient", return_value=self._mock_client(razorpay_amount_paise=118000)):
+                order_resp = self.client.post(
+                    "/api/orders",
+                    json={
+                        "customer": {"full_name": "Guest Buyer", "email": "buyer@example.com", "phone": "9876543210"},
+                        "items": [{"product_id": db.prod_id, "quantity": 1}],
+                        "delivery_method": "store_pickup",
+                        "payment_method": "razorpay_debit_card",
+                        "idempotency_key": "guest-rzp-sec-0001",
+                    },
+                )
+                self.assertEqual(order_resp.status_code, 200)
+                access_token = order_resp.json()["access_token"]
+                rzp_order = self.client.post(
+                    "/api/payments/razorpay/order",
+                    json={"order_id": db.order_id, "access_token": access_token},
+                )
+                self.assertEqual(rzp_order.status_code, 200)
+
+            sig = hmac.new(b"rzp_test_secret", b"order_rzp_123|pay_test_123", hashlib.sha256).hexdigest()
+
+            # Cross-order replay: payment belongs to a different Razorpay order
+            with patch(
+                "app.main.httpx.AsyncClient",
+                return_value=self._mock_client(razorpay_amount_paise=118000, razorpay_order_id="order_other_999"),
+            ):
+                mismatch = self.client.post(
+                    "/api/payments/razorpay/verify",
+                    json={
+                        "order_id": db.order_id,
+                        "access_token": access_token,
+                        "razorpay_order_id": "order_rzp_123",
+                        "razorpay_payment_id": "pay_test_123",
+                        "razorpay_signature": sig,
+                    },
+                )
+                self.assertEqual(mismatch.status_code, 400)
+                self.assertEqual(db.orders[db.order_id]["payment_status"], "pending")
+
+            # Currency mismatch
+            with patch(
+                "app.main.httpx.AsyncClient",
+                return_value=self._mock_client(razorpay_amount_paise=118000, razorpay_currency="USD"),
+            ):
+                bad_currency = self.client.post(
+                    "/api/payments/razorpay/verify",
+                    json={
+                        "order_id": db.order_id,
+                        "access_token": access_token,
+                        "razorpay_order_id": "order_rzp_123",
+                        "razorpay_payment_id": "pay_test_123",
+                        "razorpay_signature": sig,
+                    },
+                )
+                self.assertEqual(bad_currency.status_code, 400)
+
+            # Cancelled order cannot initiate or verify online payment
+            db.orders[db.order_id]["status"] = "cancelled"
+            create_cancelled = self.client.post(
+                "/api/payments/razorpay/order",
+                json={"order_id": db.order_id, "access_token": access_token},
+            )
+            self.assertEqual(create_cancelled.status_code, 409)
+            with patch(
+                "app.main.httpx.AsyncClient",
+                return_value=self._mock_client(razorpay_amount_paise=118000),
+            ):
+                verify_cancelled = self.client.post(
+                    "/api/payments/razorpay/verify",
+                    json={
+                        "order_id": db.order_id,
+                        "access_token": access_token,
+                        "razorpay_order_id": "order_rzp_123",
+                        "razorpay_payment_id": "pay_test_123",
+                        "razorpay_signature": sig,
+                    },
+                )
+                self.assertEqual(verify_cancelled.status_code, 409)
+
+    def test_razorpay_webhook_validates_amount_currency_and_preserves_history_status(self) -> None:
+        db = InMemoryEcommerceDB()
+        webhook_secret = "whsec_test_123"
+        with (
+            patch("app.main.settings.razorpay_key_id", "rzp_test_key"),
+            patch("app.main.settings.razorpay_key_secret", "rzp_test_secret"),
+            patch("app.main.settings.razorpay_webhook_secret", webhook_secret),
+            patch("app.main.engine", db),
+        ):
+            with patch("app.main.httpx.AsyncClient", return_value=self._mock_client(razorpay_amount_paise=118000)):
+                order_resp = self.client.post(
+                    "/api/orders",
+                    json={
+                        "customer": {"full_name": "Guest Buyer", "email": "buyer@example.com", "phone": "9876543210"},
+                        "items": [{"product_id": db.prod_id, "quantity": 1}],
+                        "delivery_method": "store_pickup",
+                        "payment_method": "razorpay_debit_card",
+                        "idempotency_key": "guest-rzp-wh-0001",
+                    },
+                )
+                access_token = order_resp.json()["access_token"]
+                self.client.post(
+                    "/api/payments/razorpay/order",
+                    json={"order_id": db.order_id, "access_token": access_token},
+                )
+
+            def send_event(payload_obj: dict):
+                raw = json.dumps(payload_obj).encode("utf-8")
+                sig = hmac.new(webhook_secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+                return self.client.post(
+                    "/api/payments/razorpay/webhook",
+                    content=raw,
+                    headers={"Content-Type": "application/json", "X-Razorpay-Signature": sig},
+                )
+
+            # Invalid JSON body with valid signature -> 400
+            bad_raw = b"{not-json"
+            bad_sig = hmac.new(webhook_secret.encode("utf-8"), bad_raw, hashlib.sha256).hexdigest()
+            self.assertEqual(
+                self.client.post(
+                    "/api/payments/razorpay/webhook",
+                    content=bad_raw,
+                    headers={"Content-Type": "application/json", "X-Razorpay-Signature": bad_sig},
+                ).status_code,
+                400,
+            )
+
+            # Underpaid webhook -> rejected 400
+            underpaid = send_event({
+                "event": "payment.captured",
+                "payload": {"payment": {"entity": {"order_id": "order_rzp_123", "id": "pay_1", "amount": 100, "currency": "INR"}}},
+            })
+            self.assertEqual(underpaid.status_code, 400)
+            self.assertEqual(db.orders[db.order_id]["payment_status"], "pending")
+
+            # Currency mismatch -> rejected 400
+            wrong_curr = send_event({
+                "event": "payment.captured",
+                "payload": {"payment": {"entity": {"order_id": "order_rzp_123", "id": "pay_1", "amount": 118000, "currency": "USD"}}},
+            })
+            self.assertEqual(wrong_curr.status_code, 400)
+
+            # Matching webhook on an already-shipped order preserves 'shipped' in history
+            db.orders[db.order_id]["status"] = "shipped"
+            valid = send_event({
+                "event": "payment.captured",
+                "payload": {"payment": {"entity": {"order_id": "order_rzp_123", "id": "pay_1", "amount": 118000, "currency": "INR"}}},
+            })
+            self.assertEqual(valid.status_code, 200)
+            self.assertEqual(db.orders[db.order_id]["payment_status"], "paid")
+            self.assertEqual(db.history[-1]["status"], "shipped")
+
+    def test_duplicate_product_lines_enforce_cumulative_stock_and_disabled_pickup(self) -> None:
+        db = InMemoryEcommerceDB()
+        db.products[db.prod_id]["stock_quantity"] = 10
+        with patch("app.main.engine", db):
+            preview = self.client.post(
+                "/api/checkout/preview",
+                json={
+                    "items": [
+                        {"product_id": db.prod_id, "quantity": 6, "selected_options": {"colour": "Royal Blue"}},
+                        {"product_id": db.prod_id, "quantity": 6, "selected_options": {"colour": "Brick Red"}},
+                    ],
+                    "delivery_method": "store_pickup",
+                },
+            )
+            self.assertEqual(preview.status_code, 422)
+            self.assertIn("Insufficient stock", preview.json()["detail"])
+
+            db.business_settings["pickup_enabled"] = False
+            disabled_pickup = self.client.post(
+                "/api/checkout/preview",
+                json={
+                    "items": [{"product_id": db.prod_id, "quantity": 1}],
+                    "delivery_method": "store_pickup",
+                },
+            )
+            self.assertEqual(disabled_pickup.status_code, 422)
+            self.assertIn("Store pickup is currently disabled", disabled_pickup.json()["detail"])
+
+    def test_guest_cancel_locks_order_row_for_update(self) -> None:
+        db = InMemoryEcommerceDB()
+        seen_sql: list[str] = []
+        original_conn = db.connect
+
+        class SpyEngine:
+            def begin(self):
+                cm = original_conn()
+                class SpyConn:
+                    def __enter__(self_inner):
+                        c = cm.__enter__()
+                        orig_exec = c.execute
+                        def exec_spy(stmt, params=None):
+                            seen_sql.append(" ".join(str(stmt).lower().split()))
+                            return orig_exec(stmt, params)
+                        c.execute = exec_spy
+                        return c
+                    def __exit__(self_inner, *args):
+                        return cm.__exit__(*args)
+                return SpyConn()
+
+            def connect(self):
+                return original_conn()
+
+        with patch("app.main.engine", SpyEngine()):
+            order_resp = self.client.post(
+                "/api/orders",
+                json={
+                    "customer": {"full_name": "Guest Buyer", "email": "buyer@example.com", "phone": "9876543210"},
+                    "items": [{"product_id": db.prod_id, "quantity": 1}],
+                    "delivery_method": "store_pickup",
+                    "payment_method": "cod",
+                    "idempotency_key": "guest-cancel-lock-0001",
+                },
+            )
+            self.assertEqual(order_resp.status_code, 200)
+            token = order_resp.json()["access_token"]
+            seen_sql.clear()
+            cancel_resp = self.client.post(
+                f"/api/guest/orders/{db.order_id}/cancel?token={token}",
+                json={"reason": "Test cancel"},
+            )
+            self.assertEqual(cancel_resp.status_code, 200)
+            self.assertTrue(
+                any("from public.orders where id = cast(:oid as uuid) for update" in q for q in seen_sql),
+                "Expected guest cancel to lock public.orders row FOR UPDATE",
+            )
 
 
 if __name__ == "__main__":

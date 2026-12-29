@@ -320,6 +320,8 @@ def compute_order_totals(
     delivery_charge = Decimal("0.00")
     delivery_charge_confirmed = True
     if delivery_method == "store_pickup":
+        if not bool(config.get("pickup_enabled", True)):
+            raise ValueError("Store pickup is currently disabled.")
         delivery_charge = Decimal("0.00")
     elif delivery_method == "standard_delivery":
         if not bool(config.get("delivery_enabled")):

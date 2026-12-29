@@ -291,6 +291,7 @@ def _load_verified_items(
         raise HTTPException(status_code=422, detail="At least one product is required for checkout.")
 
     resolved_items: list[dict[str, Any]] = []
+    requested_by_product: dict[str, int] = {}
     lock_clause = " for update" if lock_products else ""
     for item in items:
         try:
@@ -318,11 +319,13 @@ def _load_verified_items(
                 detail=f"{product['product_name']} is Price on Request. Please submit a quotation request instead.",
             )
         stock = int(product["stock_quantity"] or 0)
-        if stock < int(item.quantity):
+        cumulative_qty = requested_by_product.get(product["id"], 0) + int(item.quantity)
+        if stock < cumulative_qty:
             raise HTTPException(
                 status_code=422,
                 detail=f"Insufficient stock for {product['product_name']}. Only {stock} available.",
             )
+        requested_by_product[product["id"]] = cumulative_qty
         resolved_items.append(
             {
                 "product_id": product["id"],
@@ -524,267 +527,289 @@ def place_guest_order(payload: PlaceGuestOrderPayload) -> dict[str, Any]:
     raw_access_token = secrets.token_urlsafe(32)
     token_hash = hash_guest_token(raw_access_token)
 
-    with db.begin() as connection:
-        existing = connection.execute(
-            text(
-                """
-                select id::text, order_number, order_date, total_amount,
-                       status, payment_status, payment_method, delivery_method
-                from public.orders
-                where idempotency_key = :idem
-                """
-            ),
-            {"idem": idem_key},
-        ).mappings().first()
-        if existing is not None:
-            result = dict(existing)
-            result["status_label"] = ORDER_STATUS_LABELS.get(result["status"], result["status"])
-            result["idempotent_replay"] = True
-            return result
-
-        config = load_business_config(connection)
-        items = _load_verified_items(connection, payload.items, lock_products=True)
-        try:
-            totals = compute_order_totals(items, config, payload.delivery_method, pin_code)
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc))
-
-        payment_options = {
-            opt["id"]: opt
-            for opt in build_payment_options(
-                config,
-                totals["total_amount"],
-                payload.delivery_method,
-                pin_code,
-            )
-        }
-        chosen_payment = payment_options.get(payload.payment_method)
-        if not chosen_payment or not chosen_payment["eligible"]:
-            raise HTTPException(
-                status_code=422,
-                detail=chosen_payment["description"] if chosen_payment else "Payment method is not available.",
-            )
-
-        customer_id = _upsert_guest_customer(
-            connection, clean_name, clean_email, clean_phone, city_val, address_line
-        )
-
-        unique_suffix = uuid.uuid4().hex[:8].upper()
-        date_prefix = connection.execute(
-            text("select to_char(timezone('utc', now()), 'YYYYMMDD')")
-        ).scalar_one()
-        order_number = f"ORD-{date_prefix}-{unique_suffix}"
-
-        order_row = connection.execute(
-            text(
-                """
-                insert into public.orders (
-                    order_number, customer_id, subtotal, delivery_charge,
-                    tax_amount, discount_amount, total_amount, status,
-                    payment_status, payment_method, delivery_method,
-                    delivery_address_snapshot, notes, idempotency_key,
-                    guest_access_token_hash, customer_name, customer_email, customer_phone
-                )
-                values (
-                    :order_number, cast(:customer_id as uuid), :subtotal, :delivery_charge,
-                    :tax_amount, :discount_amount, :total_amount, 'pending_confirmation',
-                    'pending', :payment_method, :delivery_method,
-                    cast(:address_snapshot as jsonb), :notes, :idempotency_key,
-                    :token_hash, :customer_name, :customer_email, :customer_phone
-                )
-                returning id::text, order_number, order_date, subtotal, delivery_charge,
-                          tax_amount, discount_amount, total_amount, status,
-                          payment_status, payment_method, delivery_method,
-                          delivery_address_snapshot, customer_name, customer_email,
-                          customer_phone, created_at
-                """
-            ),
-            {
-                "order_number": order_number,
-                "customer_id": customer_id,
-                "subtotal": totals["subtotal"],
-                "delivery_charge": totals["delivery_charge"],
-                "tax_amount": totals["tax_amount"],
-                "discount_amount": totals["discount_amount"],
-                "total_amount": totals["total_amount"],
-                "payment_method": payload.payment_method,
-                "delivery_method": payload.delivery_method,
-                "address_snapshot": json.dumps(address_snapshot),
-                "notes": payload.notes.strip() if payload.notes else None,
-                "idempotency_key": idem_key,
-                "token_hash": token_hash,
-                "customer_name": clean_name,
-                "customer_email": clean_email,
-                "customer_phone": clean_phone,
-            },
-        ).mappings().first()
-
-        sync_trigger_exists = connection.execute(
-            text(
-                """
-                select exists (
-                    select 1 from information_schema.triggers
-                    where trigger_schema = 'public'
-                      and event_object_table = 'inventory_movements'
-                      and trigger_name = 'apply_inventory_movement'
-                )
-                """
-            )
-        ).scalar_one()
-
-        for item in items:
-            connection.execute(
+    try:
+        with db.begin() as connection:
+            existing = connection.execute(
                 text(
                     """
-                    insert into public.order_items (
-                        order_id, product_id, product_name, sku,
-                        quantity, unit_price, total_price, selected_options
-                    )
-                    values (
-                        cast(:order_id as uuid), cast(:product_id as uuid),
-                        :product_name, :sku, :quantity, :unit_price, :total_price,
-                        cast(:selected_options as jsonb)
-                    )
+                    select id::text, order_number, order_date, total_amount,
+                           status, payment_status, payment_method, delivery_method
+                    from public.orders
+                    where idempotency_key = :idem
                     """
                 ),
-                {
-                    "order_id": order_row["id"],
-                    "product_id": item["product_id"],
-                    "product_name": item["product_name"],
-                    "sku": item["sku"],
-                    "quantity": item["quantity"],
-                    "unit_price": item["unit_price"],
-                    "total_price": item["total_price"],
-                    "selected_options": json.dumps(item["selected_options"]),
-                },
-            )
-
-            prod = connection.execute(
-                text("select stock_quantity from public.products where id = cast(:pid as uuid)"),
-                {"pid": item["product_id"]},
+                {"idem": idem_key},
             ).mappings().first()
-            prev_qty = int(prod["stock_quantity"])
-            new_qty = prev_qty - int(item["quantity"])
-            if new_qty < 0:
-                raise HTTPException(status_code=422, detail=f"Insufficient stock for {item['product_name']}.")
-            connection.execute(
+            if existing is not None:
+                result = dict(existing)
+                result["status_label"] = ORDER_STATUS_LABELS.get(result["status"], result["status"])
+                result["idempotent_replay"] = True
+                return result
+
+            config = load_business_config(connection)
+            items = _load_verified_items(connection, payload.items, lock_products=True)
+            try:
+                totals = compute_order_totals(items, config, payload.delivery_method, pin_code)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc))
+
+            payment_options = {
+                opt["id"]: opt
+                for opt in build_payment_options(
+                    config,
+                    totals["total_amount"],
+                    payload.delivery_method,
+                    pin_code,
+                )
+            }
+            chosen_payment = payment_options.get(payload.payment_method)
+            if not chosen_payment or not chosen_payment["eligible"]:
+                raise HTTPException(
+                    status_code=422,
+                    detail=chosen_payment["description"] if chosen_payment else "Payment method is not available.",
+                )
+
+            customer_id = _upsert_guest_customer(
+                connection, clean_name, clean_email, clean_phone, city_val, address_line
+            )
+
+            unique_suffix = uuid.uuid4().hex[:8].upper()
+            date_prefix = connection.execute(
+                text("select to_char(timezone('utc', now()), 'YYYYMMDD')")
+            ).scalar_one()
+            order_number = f"ORD-{date_prefix}-{unique_suffix}"
+
+            order_row = connection.execute(
                 text(
                     """
-                    insert into public.inventory_movements (
-                        product_id, movement_type, quantity,
-                        previous_quantity, new_quantity, reason
+                    insert into public.orders (
+                        order_number, customer_id, subtotal, delivery_charge,
+                        tax_amount, discount_amount, total_amount, status,
+                        payment_status, payment_method, delivery_method,
+                        delivery_address_snapshot, notes, idempotency_key,
+                        guest_access_token_hash, customer_name, customer_email, customer_phone
                     )
                     values (
-                        cast(:pid as uuid), 'stock_out', :qty,
-                        :prev, :new_qty, :reason
+                        :order_number, cast(:customer_id as uuid), :subtotal, :delivery_charge,
+                        :tax_amount, :discount_amount, :total_amount, 'pending_confirmation',
+                        'pending', :payment_method, :delivery_method,
+                        cast(:address_snapshot as jsonb), :notes, :idempotency_key,
+                        :token_hash, :customer_name, :customer_email, :customer_phone
                     )
+                    returning id::text, order_number, order_date, subtotal, delivery_charge,
+                              tax_amount, discount_amount, total_amount, status,
+                              payment_status, payment_method, delivery_method,
+                              delivery_address_snapshot, customer_name, customer_email,
+                              customer_phone, created_at
                     """
                 ),
                 {
-                    "pid": item["product_id"],
-                    "qty": int(item["quantity"]),
-                    "prev": prev_qty,
-                    "new_qty": new_qty,
-                    "reason": f"Guest order {order_number} placed",
+                    "order_number": order_number,
+                    "customer_id": customer_id,
+                    "subtotal": totals["subtotal"],
+                    "delivery_charge": totals["delivery_charge"],
+                    "tax_amount": totals["tax_amount"],
+                    "discount_amount": totals["discount_amount"],
+                    "total_amount": totals["total_amount"],
+                    "payment_method": payload.payment_method,
+                    "delivery_method": payload.delivery_method,
+                    "address_snapshot": json.dumps(address_snapshot),
+                    "notes": payload.notes.strip() if payload.notes else None,
+                    "idempotency_key": idem_key,
+                    "token_hash": token_hash,
+                    "customer_name": clean_name,
+                    "customer_email": clean_email,
+                    "customer_phone": clean_phone,
                 },
-            )
-            if not sync_trigger_exists:
+            ).mappings().first()
+
+            sync_trigger_exists = connection.execute(
+                text(
+                    """
+                    select exists (
+                        select 1 from information_schema.triggers
+                        where trigger_schema = 'public'
+                          and event_object_table = 'inventory_movements'
+                          and trigger_name = 'apply_inventory_movement'
+                    )
+                    """
+                )
+            ).scalar_one()
+
+            for item in items:
                 connection.execute(
                     text(
                         """
-                        update public.products
-                        set stock_quantity = :new_qty, updated_at = timezone('utc', now())
-                        where id = cast(:pid as uuid)
+                        insert into public.order_items (
+                            order_id, product_id, product_name, sku,
+                            quantity, unit_price, total_price, selected_options
+                        )
+                        values (
+                            cast(:order_id as uuid), cast(:product_id as uuid),
+                            :product_name, :sku, :quantity, :unit_price, :total_price,
+                            cast(:selected_options as jsonb)
+                        )
                         """
                     ),
-                    {"new_qty": new_qty, "pid": item["product_id"]},
+                    {
+                        "order_id": order_row["id"],
+                        "product_id": item["product_id"],
+                        "product_name": item["product_name"],
+                        "sku": item["sku"],
+                        "quantity": item["quantity"],
+                        "unit_price": item["unit_price"],
+                        "total_price": item["total_price"],
+                        "selected_options": json.dumps(item["selected_options"]),
+                    },
                 )
 
-        connection.execute(
-            text(
-                """
-                insert into public.order_status_history (order_id, status, note, actor_type)
-                values (cast(:oid as uuid), 'pending_confirmation', :note, 'customer')
-                """
-            ),
-            {
-                "oid": order_row["id"],
-                "note": (
-                    "Order placed with Cash on Delivery; awaiting business confirmation."
-                    if payload.payment_method == "cod"
-                    else (
-                        "Order placed with Pay at Shop; payment pending at store pickup."
-                        if payload.payment_method == "pay_at_shop"
-                        else (
-                            "Order placed with Manual UPI; payment reference awaiting business verification."
-                            if payload.payment_method == "manual_upi"
-                            else "Order created; awaiting verified online payment."
+                prod = connection.execute(
+                    text("select stock_quantity from public.products where id = cast(:pid as uuid)"),
+                    {"pid": item["product_id"]},
+                ).mappings().first()
+                prev_qty = int(prod["stock_quantity"])
+                new_qty = prev_qty - int(item["quantity"])
+                if new_qty < 0:
+                    raise HTTPException(status_code=422, detail=f"Insufficient stock for {item['product_name']}.")
+                connection.execute(
+                    text(
+                        """
+                        insert into public.inventory_movements (
+                            product_id, movement_type, quantity,
+                            previous_quantity, new_quantity, reason
                         )
-                    )
-                ),
-            },
-        )
-
-        provider = (
-            "cod"
-            if payload.payment_method == "cod"
-            else (
-                "manual"
-                if payload.payment_method in {"pay_at_shop", "manual_upi"}
-                else "razorpay"
-            )
-        )
-        method_short = (
-            "cod"
-            if payload.payment_method == "cod"
-            else (
-                "pay_at_shop"
-                if payload.payment_method == "pay_at_shop"
-                else (
-                    "upi"
-                    if payload.payment_method in {"manual_upi", "razorpay_upi"}
-                    else "card"
+                        values (
+                            cast(:pid as uuid), 'stock_out', :qty,
+                            :prev, :new_qty, :reason
+                        )
+                        """
+                    ),
+                    {
+                        "pid": item["product_id"],
+                        "qty": int(item["quantity"]),
+                        "prev": prev_qty,
+                        "new_qty": new_qty,
+                        "reason": f"Guest order {order_number} placed",
+                    },
                 )
-            )
-        )
-        try:
+                if not sync_trigger_exists:
+                    connection.execute(
+                        text(
+                            """
+                            update public.products
+                            set stock_quantity = :new_qty, updated_at = timezone('utc', now())
+                            where id = cast(:pid as uuid)
+                            """
+                        ),
+                        {"new_qty": new_qty, "pid": item["product_id"]},
+                    )
+
             connection.execute(
                 text(
                     """
-                    insert into public.payments (
-                        order_id, customer_id, provider, payment_method, amount, currency, status,
-                        utr_reference, manual_verification_status
-                    )
-                    values (
-                        cast(:oid as uuid), cast(:cid as uuid), :provider,
-                        :payment_method, :amount, 'INR', 'pending',
-                        :utr_reference, :manual_verification_status
-                    )
+                    insert into public.order_status_history (order_id, status, note, actor_type)
+                    values (cast(:oid as uuid), 'pending_confirmation', :note, 'customer')
                     """
                 ),
                 {
                     "oid": order_row["id"],
-                    "cid": customer_id,
-                    "provider": provider,
-                    "payment_method": method_short,
-                    "amount": totals["total_amount"],
-                    "utr_reference": utr_reference,
-                    "manual_verification_status": (
-                        "pending" if payload.payment_method == "manual_upi" else "not_applicable"
+                    "note": (
+                        "Order placed with Cash on Delivery; awaiting business confirmation."
+                        if payload.payment_method == "cod"
+                        else (
+                            "Order placed with Pay at Shop; payment pending at store pickup."
+                            if payload.payment_method == "pay_at_shop"
+                            else (
+                                "Order placed with Manual UPI; payment reference awaiting business verification."
+                                if payload.payment_method == "manual_upi"
+                                else "Order created; awaiting verified online payment."
+                            )
+                        )
                     ),
                 },
             )
-        except IntegrityError as exc:
-            constraint_name = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
-            if (
-                constraint_name == "payments_manual_utr_reference_unique_idx"
-                or "payments_manual_utr_reference_unique_idx" in str(exc.orig)
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail="This UTR or transaction reference has already been submitted.",
-                ) from exc
-            raise
+
+            provider = (
+                "cod"
+                if payload.payment_method == "cod"
+                else (
+                    "manual"
+                    if payload.payment_method in {"pay_at_shop", "manual_upi"}
+                    else "razorpay"
+                )
+            )
+            method_short = (
+                "cod"
+                if payload.payment_method == "cod"
+                else (
+                    "pay_at_shop"
+                    if payload.payment_method == "pay_at_shop"
+                    else (
+                        "upi"
+                        if payload.payment_method in {"manual_upi", "razorpay_upi"}
+                        else "card"
+                    )
+                )
+            )
+            try:
+                connection.execute(
+                    text(
+                        """
+                        insert into public.payments (
+                            order_id, customer_id, provider, payment_method, amount, currency, status,
+                            utr_reference, manual_verification_status
+                        )
+                        values (
+                            cast(:oid as uuid), cast(:cid as uuid), :provider,
+                            :payment_method, :amount, 'INR', 'pending',
+                            :utr_reference, :manual_verification_status
+                        )
+                        """
+                    ),
+                    {
+                        "oid": order_row["id"],
+                        "cid": customer_id,
+                        "provider": provider,
+                        "payment_method": method_short,
+                        "amount": totals["total_amount"],
+                        "utr_reference": utr_reference,
+                        "manual_verification_status": (
+                            "pending" if payload.payment_method == "manual_upi" else "not_applicable"
+                        ),
+                    },
+                )
+            except IntegrityError as exc:
+                constraint_name = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+                if (
+                    constraint_name == "payments_manual_utr_reference_unique_idx"
+                    or "payments_manual_utr_reference_unique_idx" in str(exc.orig)
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="This UTR or transaction reference has already been submitted.",
+                    ) from exc
+                raise
+    except IntegrityError as exc:
+        constraint_name = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+        if constraint_name == "orders_idempotency_key_key" or "idempotency_key" in str(exc.orig):
+            with db.connect() as connection:
+                existing = connection.execute(
+                    text(
+                        """
+                        select id::text, order_number, order_date, total_amount,
+                               status, payment_status, payment_method, delivery_method
+                        from public.orders
+                        where idempotency_key = :idem
+                        """
+                    ),
+                    {"idem": idem_key},
+                ).mappings().first()
+                if existing is not None:
+                    result = dict(existing)
+                    result["status_label"] = ORDER_STATUS_LABELS.get(result["status"], result["status"])
+                    result["idempotent_replay"] = True
+                    return result
+        raise
 
     email_result = send_order_confirmation_email(
         to_email=clean_email,
@@ -809,7 +834,12 @@ def place_guest_order(payload: PlaceGuestOrderPayload) -> dict[str, Any]:
     return result
 
 
-def _verify_guest_order_access(connection, order_id: str, raw_token: str) -> dict[str, Any]:
+def _verify_guest_order_access(
+    connection,
+    order_id: str,
+    raw_token: str,
+    for_update: bool = False,
+) -> dict[str, Any]:
     try:
         validate_uuid(order_id, "order_id")
     except ValueError as exc:
@@ -818,9 +848,10 @@ def _verify_guest_order_access(connection, order_id: str, raw_token: str) -> dic
     if not raw_token or len(raw_token.strip()) < 16:
         raise HTTPException(status_code=403, detail="Valid order access token is required.")
 
+    lock_clause = " for update" if for_update else ""
     order = connection.execute(
         text(
-            """
+            f"""
             select id::text, order_number, order_date, subtotal,
                    delivery_charge, tax_amount, discount_amount,
                    total_amount, status, payment_status, payment_method,
@@ -831,6 +862,7 @@ def _verify_guest_order_access(connection, order_id: str, raw_token: str) -> dic
                    guest_access_token_hash, created_at, updated_at
             from public.orders
             where id = cast(:oid as uuid)
+            {lock_clause}
             """
         ),
         {"oid": order_id},
@@ -984,7 +1016,7 @@ def cancel_guest_order(
 ) -> dict[str, Any]:
     db = require_configured_engine()
     with db.begin() as connection:
-        order = _verify_guest_order_access(connection, order_id, token)
+        order = _verify_guest_order_access(connection, order_id, token, for_update=True)
         config = load_business_config(connection)
         if not can_customer_cancel(order["status"], config.get("allow_customer_cancellation_until")):
             raise HTTPException(
@@ -1108,6 +1140,8 @@ async def create_razorpay_payment_order(payload: RazorpayCreateOrderPayload) -> 
             "razorpay_upi",
         }:
             raise HTTPException(status_code=422, detail="Order is not configured for online Razorpay payment.")
+        if order["status"] == "cancelled":
+            raise HTTPException(status_code=409, detail="Cancelled orders cannot be paid online.")
         if order["payment_status"] == "paid":
             raise HTTPException(status_code=409, detail="Order is already paid.")
 
@@ -1196,15 +1230,48 @@ async def verify_razorpay_payment(payload: RazorpayVerifyPayload) -> dict[str, A
     rz_status = rz_payment.get("status")
     if rz_status not in {"captured", "authorized"}:
         raise HTTPException(status_code=400, detail=f"Payment status is {rz_status}, not captured.")
+    if rz_payment.get("order_id") != payload.razorpay_order_id:
+        raise HTTPException(status_code=400, detail="Payment does not belong to the specified Razorpay order.")
+    if str(rz_payment.get("currency") or "INR").upper() != "INR":
+        raise HTTPException(status_code=400, detail="Payment currency does not match INR.")
 
     with db.begin() as connection:
-        order = _verify_guest_order_access(connection, payload.order_id, payload.access_token)
+        order = _verify_guest_order_access(connection, payload.order_id, payload.access_token, for_update=True)
+        if order["payment_method"] not in {
+            "razorpay_card",
+            "razorpay_debit_card",
+            "razorpay_credit_card",
+            "razorpay_upi",
+        }:
+            raise HTTPException(status_code=422, detail="Order is not configured for online Razorpay payment.")
+        if order["status"] == "cancelled":
+            raise HTTPException(status_code=409, detail="Cancelled orders cannot be marked as paid.")
         expected_paise = int(quantize_money(order["total_amount"]) * 100)
         if int(rz_payment.get("amount") or 0) != expected_paise:
             raise HTTPException(status_code=400, detail="Verified payment amount does not match order total.")
 
         if order["payment_status"] == "paid":
             return {"status": "verified", "order_id": order["id"], "payment_status": "paid", "idempotent_replay": True}
+
+        pay_row = connection.execute(
+            text(
+                """
+                select id::text, gateway_order_id, status
+                from public.payments
+                where order_id = cast(:oid as uuid)
+                  and provider = 'razorpay'
+                order by created_at desc
+                limit 1
+                for update
+                """
+            ),
+            {"oid": order["id"]},
+        ).mappings().first()
+        if pay_row is None or pay_row["gateway_order_id"] != payload.razorpay_order_id:
+            raise HTTPException(
+                status_code=400,
+                detail="Razorpay order does not match this order's payment record.",
+            )
 
         connection.execute(
             text(
@@ -1275,7 +1342,10 @@ async def razorpay_webhook(request: Request) -> dict[str, str]:
     if not signature or not hmac.compare_digest(expected, signature):
         raise HTTPException(status_code=400, detail="Invalid webhook signature.")
 
-    event = json.loads(raw_body.decode("utf-8"))
+    try:
+        event = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid webhook JSON payload.")
     event_type = event.get("event", "")
     payment_entity = (event.get("payload") or {}).get("payment", {}).get("entity", {})
     rz_order_id = payment_entity.get("order_id")
@@ -1288,10 +1358,12 @@ async def razorpay_webhook(request: Request) -> dict[str, str]:
         pay_row = connection.execute(
             text(
                 """
-                select p.id::text, p.order_id::text, p.status
+                select p.id::text, p.order_id::text, p.status,
+                       o.total_amount, o.status as order_status
                 from public.payments p
+                join public.orders o on o.id = p.order_id
                 where p.gateway_order_id = :rz_oid
-                for update
+                for update of p, o
                 """
             ),
             {"rz_oid": rz_order_id},
@@ -1300,6 +1372,19 @@ async def razorpay_webhook(request: Request) -> dict[str, str]:
             return {"status": "ignored"}
 
         if event_type == "payment.captured" and pay_row["status"] != "paid":
+            expected_paise = int(quantize_money(pay_row["total_amount"]) * 100)
+            captured_amount = payment_entity.get("amount")
+            captured_currency = str(payment_entity.get("currency") or "INR").upper()
+            if captured_currency != "INR" or int(captured_amount or 0) != expected_paise:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Webhook payment amount or currency does not match order total.",
+                )
+            resulting_status = (
+                "confirmed"
+                if pay_row["order_status"] in {"pending", "pending_confirmation"}
+                else pay_row["order_status"]
+            )
             connection.execute(
                 text(
                     """
@@ -1329,10 +1414,14 @@ async def razorpay_webhook(request: Request) -> dict[str, str]:
                 text(
                     """
                     insert into public.order_status_history (order_id, status, note, actor_type)
-                    values (cast(:oid as uuid), 'confirmed', :note, 'payment_gateway')
+                    values (cast(:oid as uuid), :status, :note, 'payment_gateway')
                     """
                 ),
-                {"oid": pay_row["order_id"], "note": f"Webhook captured payment {rz_payment_id}"},
+                {
+                    "oid": pay_row["order_id"],
+                    "status": resulting_status,
+                    "note": f"Webhook captured payment {rz_payment_id}",
+                },
             )
         elif event_type == "payment.failed" and pay_row["status"] == "pending":
             connection.execute(
