@@ -4,7 +4,6 @@ import { Footer, Header } from '../components/Layout'
 import { ProductFlipCard } from '../components/ProductFlipCard'
 import { ProductPhoto } from '../components/ProductPhoto'
 import { CATEGORY_REFERENCES, OFFICIAL_BRANDS } from '../data/catalogReferences'
-import { getLocalProductImage } from '../data/productImages'
 import { useStore } from '../context/storeContextDef'
 import { getBrands, getPaginatedProducts, type Brand, type Product } from '../services/api'
 
@@ -53,31 +52,6 @@ export function HomePage() {
             />
             <p className="roof-caption">Illustrative material reference · verified stock listed in catalogue</p>
           </div>
-        </section>
-
-        <section className="category-section home-categories">
-          <div className="section-heading">
-            <p className="eyebrow">10 Core Roofing Categories</p>
-            <h2>Shop by material category.</h2>
-          </div>
-          <div className="category-strip-grid">
-            {CATEGORY_REFERENCES.map((category, index) => {
-              const localImage = getLocalProductImage(category.slug)
-              return (
-                <NavLink key={category.slug} to={`/products?category=${encodeURIComponent(category.slug)}`} className="category-tile">
-                  <div className="category-tile-media">
-                    <ProductPhoto src={localImage || category.image} alt={category.imageAlt} label={category.name} />
-                    {!localImage && category.image ? <span className="photo-disclaimer">{category.note}</span> : null}
-                  </div>
-                  <div className="category-tile-body">
-                    <span>{String(index + 1).padStart(2, '0')}</span>
-                    <h3>{category.name}</h3>
-                  </div>
-                </NavLink>
-              )
-            })}
-          </div>
-          <NavLink className="section-link" to="/categories">Explore full category specifications <span>↗</span></NavLink>
         </section>
 
         <section className="featured-section">
