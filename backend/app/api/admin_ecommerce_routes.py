@@ -545,7 +545,14 @@ def admin_update_order_status(
         if (
             next_payment_status == "paid"
             and existing["payment_status"] != "paid"
-            and existing["payment_method"] in {"razorpay_card", "razorpay_upi", "online_card", "upi"}
+            and existing["payment_method"] in {
+                "razorpay_card",
+                "razorpay_debit_card",
+                "razorpay_credit_card",
+                "razorpay_upi",
+                "online_card",
+                "upi",
+            }
         ):
             verified_gateway_payment = connection.execute(
                 text(

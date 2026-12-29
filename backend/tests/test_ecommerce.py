@@ -697,34 +697,51 @@ class EcommerceBackendTests(unittest.TestCase):
 
                 return R()
 
-        def handler(sql, params):
-            if "from public.admin_profiles" in sql:
-                return FakeResult([{"id": "00000000-0000-0000-0000-000000000010", "full_name": "Marimuthu", "email": "owner@example.com", "role": "owner", "is_active": True}])
-            if "from public.orders" in sql and "for update" in sql:
-                return FakeResult([{
-                    "id": "00000000-0000-0000-0000-000000000001",
-                    "order_number": "ORD-20261221-1234",
-                    "status": "pending_confirmation",
-                    "payment_status": "pending",
-                    "payment_method": "razorpay_card",
-                }])
-            if "from public.payments" in sql:
-                return FakeResult(scalar=False)
-            return FakeResult()
+        protected_methods = (
+            "razorpay_card",
+            "razorpay_upi",
+            "razorpay_debit_card",
+            "razorpay_credit_card",
+            "online_card",
+            "upi",
+        )
 
-        with (
-            patch("app.main.settings.supabase_url", "https://example.invalid"),
-            patch("app.main.settings.supabase_anon_key", "test-only"),
-            patch("app.main.httpx.AsyncClient", return_value=FakeClient()),
-            patch("app.main.engine", FakeEngine(handler)),
-        ):
-            resp = self.client.patch(
-                "/api/admin/orders/00000000-0000-0000-0000-000000000001/status",
-                headers={"Authorization": "Bearer test-token"},
-                json={"status": "confirmed", "payment_status": "paid"},
-            )
-        self.assertEqual(resp.status_code, 422)
-        self.assertIn("verified payment gateway transaction", resp.json()["detail"])
+        for payment_method in protected_methods:
+            with self.subTest(payment_method=payment_method):
+                def handler(sql, params, method=payment_method):
+                    if "from public.admin_profiles" in sql:
+                        return FakeResult([{
+                            "id": "00000000-0000-0000-0000-000000000010",
+                            "full_name": "Marimuthu",
+                            "email": "owner@example.com",
+                            "role": "owner",
+                            "is_active": True,
+                        }])
+                    if "from public.orders" in sql and "for update" in sql:
+                        return FakeResult([{
+                            "id": "00000000-0000-0000-0000-000000000001",
+                            "order_number": "ORD-20261221-1234",
+                            "status": "pending_confirmation",
+                            "payment_status": "pending",
+                            "payment_method": method,
+                        }])
+                    if "from public.payments" in sql:
+                        return FakeResult(scalar=False)
+                    return FakeResult()
+
+                with (
+                    patch("app.main.settings.supabase_url", "https://example.invalid"),
+                    patch("app.main.settings.supabase_anon_key", "test-only"),
+                    patch("app.main.httpx.AsyncClient", return_value=FakeClient()),
+                    patch("app.main.engine", FakeEngine(handler)),
+                ):
+                    resp = self.client.patch(
+                        "/api/admin/orders/00000000-0000-0000-0000-000000000001/status",
+                        headers={"Authorization": "Bearer test-token"},
+                        json={"status": "confirmed", "payment_status": "paid"},
+                    )
+                self.assertEqual(resp.status_code, 422)
+                self.assertIn("verified payment gateway transaction", resp.json()["detail"])
 
     def test_paginated_products_without_db_reports_database_unavailable(self) -> None:
         with patch("app.main.engine", None):
