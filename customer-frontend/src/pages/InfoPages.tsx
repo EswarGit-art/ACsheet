@@ -70,9 +70,9 @@ export function ContactPage() {
     const formElement = event.currentTarget
     if (!formElement.reportValidity()) return
     const form = new FormData(formElement)
-    const phone = String(form.get('phone') || '')
-    if (phone.replace(/\D/g, '').replace(/^91/, '').length !== 10) {
-      setPhoneError('Enter a valid 10-digit Indian mobile number.')
+    const phone = normalizePhoneInput(String(form.get('phone') || ''))
+    if (!/^[6-9]\d{9}$/.test(phone)) {
+      setPhoneError('Enter a valid 10-digit Indian mobile number starting with 6-9.')
       return
     }
     const productCategory = String(form.get('product_category') || '')
@@ -251,6 +251,7 @@ export function QuotationPage() {
   const [products, setProducts] = useState<Product[]>([])
   const [loadError, setLoadError] = useState('')
   const [items, setItems] = useState<Record<string, number>>({})
+  const [submitting, setSubmitting] = useState(false)
   const [status, setStatus] = useState('')
   const [error, setError] = useState('')
   useEffect(() => { getProducts().then(setProducts).catch((issue) => setLoadError(issue instanceof Error ? issue.message : 'Product data is unavailable.')) }, [])
@@ -258,16 +259,23 @@ export function QuotationPage() {
     event.preventDefault()
     setStatus('')
     setError('')
-    const form = new FormData(event.currentTarget)
+    const formElement = event.currentTarget
+    const form = new FormData(formElement)
     const selectedItems = Object.entries(items).filter(([, quantity]) => quantity > 0).map(([product_id, quantity]) => ({ product_id, quantity }))
     if (selectedItems.length === 0) {
       setError('Select at least one published product and quantity.')
       return
     }
+    const cleanPhone = normalizePhoneInput(String(form.get('phone') || ''))
+    if (!/^[6-9]\d{9}$/.test(cleanPhone)) {
+      setError('Enter a valid 10-digit Indian mobile number starting with 6-9.')
+      return
+    }
+    setSubmitting(true)
     try {
       const result = await createQuotation({
         full_name: String(form.get('full_name')),
-        phone: String(form.get('phone')),
+        phone: cleanPhone,
         email: String(form.get('email') || '') || null,
         address: String(form.get('address') || '') || null,
         city: String(form.get('city') || '') || null,
@@ -275,8 +283,12 @@ export function QuotationPage() {
         notes: String(form.get('notes') || '') || null,
       })
       setStatus(`Quotation ${result.quotation_number} created.`)
+      setItems({})
+      formElement.reset()
     } catch (issue) {
       setError(issue instanceof Error ? issue.message : 'Quotation could not be created.')
+    } finally {
+      setSubmitting(false)
     }
   }
   const selectedCount = useMemo(() => Object.values(items).filter((quantity) => quantity > 0).length, [items])
@@ -303,7 +315,7 @@ export function QuotationPage() {
           ))}
           {error ? <p className="error-text">{error}</p> : null}
           {status ? <p className="success-text">{status}</p> : null}
-          <button className="primary-action" type="submit" disabled={products.length === 0 || Boolean(loadError)}>Create quotation</button>
+          <button className="primary-action" type="submit" disabled={submitting || products.length === 0 || Boolean(loadError)}>{submitting ? 'Creating quotation…' : 'Create quotation'}</button>
         </section>
       </form>
     </PageFrame>
