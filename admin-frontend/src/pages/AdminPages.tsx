@@ -1007,15 +1007,24 @@ export function OrdersPage() {
                   <td>{order.payment_method || 'Not recorded'}</td>
                   <td>₹{Number(order.total_amount).toLocaleString('en-IN')}</td>
                   <td>
-                    <select className="table-select" value={order.status === 'pending' ? 'pending_confirmation' : order.status === 'completed' ? 'delivered' : order.status} onChange={async (event) => {
-                      try {
-                        await adminApi.updateOrderStatus(order.id, event.target.value, order.payment_status)
-                        orders.reload()
-                        setToast('Order status updated.')
-                      } catch (issue) {
-                        setToast(issue instanceof Error ? issue.message : 'Status update failed.')
-                      }
-                    }}>
+                    <select
+                      className="table-select"
+                      disabled={order.status === 'cancelled'}
+                      value={order.status === 'pending' ? 'pending_confirmation' : order.status === 'completed' ? 'delivered' : order.status}
+                      onChange={async (event) => {
+                        const nextStatus = event.target.value
+                        if (nextStatus === 'cancelled' && !window.confirm(`Cancel order ${order.order_number} and restore its stock to inventory?`)) {
+                          return
+                        }
+                        try {
+                          await adminApi.updateOrderStatus(order.id, nextStatus, order.payment_status)
+                          orders.reload()
+                          setToast('Order status updated.')
+                        } catch (issue) {
+                          setToast(issue instanceof Error ? issue.message : 'Status update failed.')
+                        }
+                      }}
+                    >
                       {ORDER_STATUS_OPTIONS.map(([val, label]) => <option key={val} value={val}>{label}</option>)}
                     </select>
                   </td>
