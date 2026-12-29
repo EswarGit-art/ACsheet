@@ -926,7 +926,10 @@ type OrderDetail = {
     gateway_payment_id?: string | null
     amount: number
     status: string
+    collected_by?: string | null
+    collected_by_name?: string | null
     collected_at?: string | null
+    metadata?: Record<string, unknown> | null
     utr_reference?: string | null
     manual_verification_status?: string
     manual_reviewed_by?: string | null
@@ -935,18 +938,44 @@ type OrderDetail = {
   }>
 }
 
+function formatPaymentMethodLabel(method?: string | null): string {
+  if (!method) return 'Not recorded'
+  if (method === 'cod' || method === 'cash_on_delivery') return 'COD'
+  if (method === 'pay_at_shop') return 'Pay at Shop'
+  if (method === 'manual_upi') return 'Manual UPI'
+  if (method === 'razorpay_upi') return 'Razorpay UPI'
+  if (method === 'razorpay_debit_card') return 'Razorpay Debit Card'
+  if (method === 'razorpay_credit_card') return 'Razorpay Credit Card'
+  if (method === 'razorpay_card') return 'Razorpay Card'
+  if (method === 'enquiry') return 'Enquiry'
+  return method
+}
+
 export function OrdersPage() {
   const orders = useApi<Order[]>(() => adminApi.orders())
   const [searchParams, setSearchParams] = useSearchParams()
   const [detail, setDetail] = useState<OrderDetail | null>(null)
   const [reviewingPaymentId, setReviewingPaymentId] = useState('')
   const [reviewNote, setReviewNote] = useState('')
+  const [confirmCollectOpen, setConfirmCollectOpen] = useState(false)
+  const [collectConfirmed, setCollectConfirmed] = useState(false)
+  const [collectNote, setCollectNote] = useState('')
+  const [collectingOrderId, setCollectingOrderId] = useState('')
+  const [collectError, setCollectError] = useState('')
   const [toast, setToast] = useState('')
   const inspectParam = searchParams.get('inspect')
+
+  const resetCollectState = () => {
+    setConfirmCollectOpen(false)
+    setCollectConfirmed(false)
+    setCollectNote('')
+    setCollectError('')
+  }
 
   const openDetail = async (id: string) => {
     try {
       setReviewNote('')
+      resetCollectState()
       setDetail(await adminApi.orderDetail(id))
     } catch (issue) {
       setToast(issue instanceof Error ? issue.message : 'Could not load order details.')
@@ -960,6 +989,7 @@ export function OrdersPage() {
       .then((data) => {
         if (active) {
           setReviewNote('')
+          resetCollectState()
           setDetail(data)
         }
       })
@@ -975,6 +1005,34 @@ export function OrdersPage() {
       })
     return () => { active = false }
   }, [inspectParam, searchParams, setSearchParams])
+
+  const submitOfflineCollection = async (target: OrderDetail, outstandingAmount: number) => {
+    if (!collectConfirmed) return
+    setCollectingOrderId(target.id)
+    setCollectError('')
+    try {
+      const collectionMethod = target.payment_method === 'cod' ? 'cash_on_delivery' : 'pay_at_shop'
+      await adminApi.collectCod(target.id, {
+        amount_collected: outstandingAmount,
+        collection_method: collectionMethod,
+        note: collectNote.trim() || undefined,
+      })
+      setToast(
+        target.payment_method === 'pay_at_shop'
+          ? `Pay at Shop payment of ₹${outstandingAmount.toLocaleString('en-IN')} recorded as collected.`
+          : `COD payment of ₹${outstandingAmount.toLocaleString('en-IN')} recorded as collected.`,
+      )
+      resetCollectState()
+      orders.reload()
+      await openDetail(target.id)
+    } catch (issue) {
+      const message = issue instanceof Error ? issue.message : 'Could not record payment collection.'
+      setCollectError(message)
+      setToast(message)
+    } finally {
+      setCollectingOrderId('')
+    }
+  }
 
   const reviewManualPayment = async (paymentId: string, orderNumber: string, decision: 'verified' | 'rejected') => {
     const label = decision === 'verified' ? 'Verify' : 'Reject'
@@ -1093,15 +1151,32 @@ export function OrdersPage() {
             </div>
 
             <div>
-              <p className="eyebrow">Payments ({detail.payment_method || 'Not recorded'})</p>
+              <p className="eyebrow">Payments</p>
+              <div className="status-list" style={{ padding: 0, marginBottom: 10 }}>
+                <div><span>Payment Method</span><strong>{formatPaymentMethodLabel(detail.payment_method)}</strong></div>
+                <div><span>Payment Status</span><span className="status-chip">{detail.payment_status === 'paid' ? 'Paid' : detail.payment_status === 'pending' ? 'Pending' : detail.payment_status}</span></div>
+              </div>
               {detail.notes ? <p className="pending-note" style={{ marginBottom: 8 }}><strong>Order notes:</strong> {detail.notes}</p> : null}
               {detail.expected_delivery_date ? <p className="pending-note" style={{ marginBottom: 8 }}><strong>Expected delivery date:</strong> {new Date(detail.expected_delivery_date).toLocaleDateString()}</p> : null}
               {detail.delivery_info ? <p className="pending-note" style={{ marginBottom: 8 }}><strong>Delivery info:</strong> {detail.delivery_info}</p> : null}
               {detail.cancellation_reason ? <p className="form-error" style={{ marginBottom: 8 }}><strong>Cancelled:</strong> {detail.cancellation_reason}</p> : null}
               {detail.payments.length === 0 ? <p className="pending-note">No payment records linked to this order.</p> : null}
-              {detail.payments.map((p) => (
+              {detail.payments.map((p) => {
+                const collectionMethod = typeof p.metadata?.collection_method === 'string'
+                  ? formatPaymentMethodLabel(p.metadata.collection_method)
+                  : formatPaymentMethodLabel(p.payment_method)
+                const collectionNote = typeof p.metadata?.collection_note === 'string' ? p.metadata.collection_note : ''
+                return (
                 <div key={p.id} style={{ border: '1px solid #ded8cd', padding: 10, marginTop: 6 }}>
-                  <strong>{p.provider.toUpperCase()} / {p.payment_method}</strong> — Status: <span className="status-chip">{p.status}</span> — ₹{Number(p.amount).toLocaleString('en-IN')}
+                  <strong>{p.provider.toUpperCase()} / {formatPaymentMethodLabel(p.payment_method)}</strong> — Status: <span className="status-chip">{p.status === 'paid' ? 'Paid' : p.status === 'pending' ? 'Pending' : p.status}</span> — ₹{Number(p.amount).toLocaleString('en-IN')}
+                  {p.status === 'paid' && (p.collected_at || p.collected_by_name) ? (
+                    <div style={{ fontSize: 12, marginTop: 6 }}>
+                      <strong>Paid / Collected</strong> ({collectionMethod})
+                      {p.collected_by_name ? ` · by ${p.collected_by_name}` : p.collected_by ? ` · by ${p.collected_by}` : ''}
+                      {p.collected_at ? ` · ${new Date(p.collected_at).toLocaleString()}` : ''}
+                      {collectionNote ? <div style={{ marginTop: 2 }}>Note: {collectionNote}</div> : null}
+                    </div>
+                  ) : null}
                   {p.gateway_payment_id ? <div style={{ fontSize: 11, marginTop: 4 }}>Gateway Payment ID: {p.gateway_payment_id}</div> : null}
                   {p.utr_reference ? <div style={{ fontSize: 12, marginTop: 4 }}>UTR / Reference: <code>{p.utr_reference}</code></div> : null}
                   {p.manual_verification_status && p.manual_verification_status !== 'not_applicable' ? (
@@ -1131,19 +1206,87 @@ export function OrdersPage() {
                     </div>
                   ) : null}
                 </div>
-              ))}
-              {(detail.payment_method === 'cod' || detail.payment_method === 'pay_at_shop') && detail.payment_status !== 'paid' && detail.status !== 'cancelled' ? (
-                <button className="copper-button" style={{ marginTop: 10 }} type="button" onClick={async () => {
-                  try {
-                    await adminApi.collectCod(detail.id)
-                    setToast(detail.payment_method === 'pay_at_shop' ? 'Pay at Shop collection recorded.' : 'COD collection recorded.')
-                    orders.reload()
-                    await openDetail(detail.id)
-                  } catch (issue) {
-                    setToast(issue instanceof Error ? issue.message : 'Could not record payment collection.')
-                  }
-                }}>{detail.payment_method === 'pay_at_shop' ? 'Record Pay at Shop Collected' : 'Record COD Payment Collected'}</button>
-              ) : null}
+                )
+              })}
+              {(() => {
+                const isOfflineOrder = detail.payment_method === 'cod' || detail.payment_method === 'pay_at_shop'
+                const pendingPayment = detail.payments.find(
+                  (p) => (p.provider === 'cod' || p.provider === 'manual')
+                    && (p.payment_method === 'cod' || p.payment_method === 'pay_at_shop')
+                    && p.status !== 'paid',
+                )
+                if (!isOfflineOrder || detail.payment_status === 'paid' || detail.status === 'cancelled' || !pendingPayment) {
+                  return null
+                }
+                const outstandingAmount = Number(pendingPayment.amount ?? detail.total_amount)
+                const isCod = detail.payment_method === 'cod'
+                if (!confirmCollectOpen) {
+                  return (
+                    <button
+                      className="copper-button"
+                      style={{ marginTop: 12 }}
+                      type="button"
+                      onClick={() => {
+                        setCollectConfirmed(false)
+                        setCollectError('')
+                        setConfirmCollectOpen(true)
+                      }}
+                    >
+                      {isCod ? 'Mark COD as Collected' : 'Mark Pay at Shop as Collected'}
+                    </button>
+                  )
+                }
+                return (
+                  <div
+                    role="dialog"
+                    aria-label={isCod ? 'Confirm COD Payment Collection' : 'Confirm Pay at Shop Collection'}
+                    style={{ marginTop: 12, border: '1px solid #8c6239', background: '#faf6ef', padding: 14, display: 'grid', gap: 10 }}
+                  >
+                    <strong>{isCod ? 'Confirm COD Cash Collection' : 'Confirm Pay at Shop Collection'}</strong>
+                    <div style={{ fontSize: 13 }}>
+                      Order: <strong>{detail.order_number}</strong><br />
+                      Outstanding Amount: <strong>₹{outstandingAmount.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>
+                    </div>
+                    <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+                      Collection note (optional)
+                      <input
+                        type="text"
+                        maxLength={300}
+                        value={collectNote}
+                        onChange={(event) => setCollectNote(event.target.value)}
+                        placeholder="e.g. Cash received by delivery person"
+                      />
+                    </label>
+                    <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13 }}>
+                      <input
+                        type="checkbox"
+                        checked={collectConfirmed}
+                        onChange={(event) => setCollectConfirmed(event.target.checked)}
+                      />
+                      <span>I confirm that the actual cash payment of ₹{outstandingAmount.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} has been received.</span>
+                    </label>
+                    {collectError ? <p className="form-error" role="alert" style={{ margin: 0 }}>{collectError}</p> : null}
+                    <div className="row-actions">
+                      <button
+                        className="copper-button"
+                        type="button"
+                        disabled={!collectConfirmed || collectingOrderId !== ''}
+                        onClick={() => void submitOfflineCollection(detail, outstandingAmount)}
+                      >
+                        {collectingOrderId === detail.id ? 'Recording…' : 'Confirm Payment Collected'}
+                      </button>
+                      <button
+                        className="secondary-button"
+                        type="button"
+                        disabled={collectingOrderId !== ''}
+                        onClick={resetCollectState}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )
+              })()}
             </div>
 
             <div>
@@ -1176,6 +1319,8 @@ type PaymentRecord = {
   status: string
   refund_status: string
   utr_reference?: string | null
+  collected_by_name?: string | null
+  collected_at?: string | null
   manual_verification_status?: string
   manual_reviewed_at?: string | null
   manual_reviewed_by_name?: string | null
@@ -1229,7 +1374,10 @@ export function PaymentsPage() {
                   <td>{p.manual_verification_status === 'not_applicable' ? '—' : p.manual_verification_status || '—'}</td>
                   <td>
                     {p.manual_reviewed_by_name ? <div>{p.manual_reviewed_by_name}</div> : null}
-                    {p.manual_reviewed_at ? <small>{new Date(p.manual_reviewed_at).toLocaleString()}</small> : (!p.manual_reviewed_by_name ? '—' : null)}
+                    {p.manual_reviewed_at ? <small>{new Date(p.manual_reviewed_at).toLocaleString()}</small> : null}
+                    {!p.manual_reviewed_by_name && !p.manual_reviewed_at && p.collected_by_name ? <div>{p.collected_by_name}</div> : null}
+                    {!p.manual_reviewed_by_name && !p.manual_reviewed_at && p.collected_at ? <small>{new Date(p.collected_at).toLocaleString()}</small> : null}
+                    {!p.manual_reviewed_by_name && !p.manual_reviewed_at && !p.collected_by_name && !p.collected_at ? '—' : null}
                   </td>
                   <td>
                     {p.provider === 'manual' && p.payment_method === 'upi' && p.manual_verification_status === 'pending' ? (

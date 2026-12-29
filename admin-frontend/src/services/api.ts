@@ -191,8 +191,8 @@ export const adminApi = {
   orderDetail: (id: string) => request(`/api/admin/orders/${id}`),
   updateOrderStatus: (id: string, status: string, payment_status?: string, note?: string) =>
     request(`/api/admin/orders/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status, payment_status, note }) }),
-  collectCod: (id: string, note?: string) =>
-    request(`/api/admin/orders/${id}/cod-collect`, { method: 'POST', body: JSON.stringify({ note }) }),
+  collectCod: (id: string, payload?: { amount_collected?: number; collection_method?: string; note?: string }) =>
+    request(`/api/admin/orders/${id}/cod-collect`, { method: 'POST', body: JSON.stringify(payload ?? {}) }),
   payments: () => request('/api/admin/payments'),
   reviewManualPayment: (paymentId: string, decision: 'verified' | 'rejected', note?: string) =>
     request(`/api/admin/payments/${paymentId}/manual-review`, {
