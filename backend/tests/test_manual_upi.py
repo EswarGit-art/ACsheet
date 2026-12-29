@@ -267,8 +267,15 @@ class ManualUpiAdminApiTests(unittest.TestCase):
                     return FakeAllResult([])
                 if "from public.order_status_history" in q:
                     return FakeAllResult(list(self.db.history))
-                if "select id::text, provider, payment_method" in q and "from public.payments" in q:
-                    return FakeAllResult([dict(self.db.payment)])
+                if "from public.payments p left join public.admin_profiles collector" in q:
+                    return FakeAllResult([
+                        {
+                            **self.db.payment,
+                            "collected_by": None,
+                            "collected_by_name": None,
+                            "metadata": {},
+                        }
+                    ])
                 if "from public.payments p join public.orders o" in q:
                     return FakeAllResult([
                         {

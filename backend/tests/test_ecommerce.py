@@ -1083,5 +1083,216 @@ class EcommerceBackendTests(unittest.TestCase):
             app.dependency_overrides.clear()
 
 
+class CodCollectionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.client = TestClient(app)
+
+    def tearDown(self) -> None:
+        app.dependency_overrides.clear()
+
+    def _override_admin(self) -> dict[str, Any]:
+        from app.main import get_admin_profile as main_admin_profile
+        from app.core.runtime import get_admin_profile as rt_admin_profile
+
+        admin = {
+            "id": "11111111-1111-1111-1111-111111111111",
+            "role": "owner",
+            "full_name": "Test Owner",
+            "is_active": True,
+        }
+        app.dependency_overrides[main_admin_profile] = lambda: admin
+        app.dependency_overrides[rt_admin_profile] = lambda: admin
+        return admin
+
+    @staticmethod
+    def _make_db(
+        *,
+        payment_method: str = "cod",
+        order_status: str = "delivered",
+        payment_status: str = "pending",
+        total_amount: str = "1500.00",
+        has_payment_row: bool = True,
+        payment_row_status: str = "pending",
+    ):
+        state = {
+            "order": {
+                "id": "22222222-2222-2222-2222-222222222222",
+                "order_number": "ORD-20261229-COD01",
+                "payment_method": payment_method,
+                "payment_status": payment_status,
+                "status": order_status,
+                "total_amount": total_amount,
+            },
+            "payment": (
+                {
+                    "id": "33333333-3333-3333-3333-333333333333",
+                    "order_id": "22222222-2222-2222-2222-222222222222",
+                    "provider": "cod" if payment_method == "cod" else "manual",
+                    "payment_method": payment_method if payment_method in {"cod", "pay_at_shop"} else "upi",
+                    "amount": total_amount,
+                    "status": payment_row_status,
+                    "collected_by": None,
+                    "collected_at": None,
+                    "metadata": {"existing_key": "keep"},
+                }
+                if has_payment_row
+                else None
+            ),
+            "history": [],
+        }
+
+        class FakeConn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return None
+
+            def execute(self, statement, params=None):
+                import json as _json
+
+                q = " ".join(str(statement).split()).lower()
+                p = params or {}
+                if "from public.orders" in q and "for update" in q:
+                    return FakeResult(rows=[dict(state["order"])])
+                if "from public.payments" in q and "for update" in q:
+                    pay = state["payment"]
+                    if pay and pay["provider"] in {"cod", "manual"} and pay["payment_method"] in {"cod", "pay_at_shop"}:
+                        return FakeResult(rows=[dict(pay)])
+                    return FakeResult(rows=[])
+                if "update public.payments" in q:
+                    pay = state["payment"]
+                    if pay is None or pay["status"] == "paid":
+                        return FakeResult(rows=[])
+                    pay["status"] = "paid"
+                    pay["collected_by"] = p["aid"]
+                    pay["collected_at"] = "2026-12-29T13:10:00Z"
+                    pay["metadata"] = {**pay["metadata"], **_json.loads(p["meta"])}
+                    return FakeResult(rows=[{"id": pay["id"], "collected_at": pay["collected_at"]}])
+                if "update public.orders set payment_status = 'paid'" in q:
+                    state["order"]["payment_status"] = "paid"
+                    return FakeResult(rows=[dict(state["order"])])
+                if "update public.orders set status = :status" in q:
+                    state["order"]["status"] = p["status"]
+                    state["order"]["payment_status"] = p["payment_status"]
+                    return FakeResult(rows=[dict(state["order"])])
+                if "insert into public.order_status_history" in q:
+                    state["history"].append(dict(p))
+                    return FakeResult(rows=[])
+                raise AssertionError(f"Unexpected query: {q}")
+
+        class FakeDb:
+            def begin(self):
+                return FakeConn()
+
+            def connect(self):
+                return FakeConn()
+
+        return FakeDb(), state
+
+    def test_cod_collection_requires_admin_auth(self) -> None:
+        resp = self.client.post(
+            "/api/admin/orders/22222222-2222-2222-2222-222222222222/cod-collect",
+            json={"amount_collected": 1500.0},
+        )
+        self.assertEqual(resp.status_code, 401)
+
+    def test_cod_collection_success_and_duplicate_rejected(self) -> None:
+        admin = self._override_admin()
+        db, state = self._make_db()
+        with patch("app.api.admin_ecommerce_routes.require_configured_engine", return_value=db):
+            ok = self.client.post(
+                f"/api/admin/orders/{state['order']['id']}/cod-collect",
+                json={
+                    "amount_collected": 1500.0,
+                    "collection_method": "cash_on_delivery",
+                    "note": "Cash handed over at gate",
+                },
+            )
+            self.assertEqual(ok.status_code, 200, ok.text)
+            body = ok.json()
+            self.assertEqual(body["status"], "collected")
+            self.assertEqual(body["payment_status"], "paid")
+            self.assertEqual(body["amount_collected"], 1500.0)
+            self.assertEqual(body["collection_method"], "cash_on_delivery")
+            self.assertEqual(body["collected_by"], admin["id"])
+            self.assertEqual(body["collected_by_name"], "Test Owner")
+            self.assertIsNotNone(body["collected_at"])
+            self.assertEqual(state["order"]["payment_status"], "paid")
+            self.assertEqual(state["payment"]["status"], "paid")
+            self.assertEqual(state["payment"]["metadata"]["existing_key"], "keep")
+            self.assertEqual(state["payment"]["metadata"]["collection_note"], "Cash handed over at gate")
+            self.assertEqual(len(state["history"]), 1)
+            self.assertIn("1,500.00", state["history"][0]["note"])
+
+            dup = self.client.post(
+                f"/api/admin/orders/{state['order']['id']}/cod-collect",
+                json={"amount_collected": 1500.0},
+            )
+            self.assertEqual(dup.status_code, 409)
+
+    def test_cod_collection_rejects_wrong_amount(self) -> None:
+        self._override_admin()
+        db, state = self._make_db(total_amount="1500.00")
+        with patch("app.api.admin_ecommerce_routes.require_configured_engine", return_value=db):
+            for bad_amount in (0, 1499.99, 1500.01):
+                resp = self.client.post(
+                    f"/api/admin/orders/{state['order']['id']}/cod-collect",
+                    json={"amount_collected": bad_amount},
+                )
+                self.assertEqual(resp.status_code, 422, f"amount={bad_amount}: {resp.text}")
+        self.assertEqual(state["order"]["payment_status"], "pending")
+        self.assertEqual(state["payment"]["status"], "pending")
+
+    def test_cod_collection_rejects_non_cod_cancelled_and_missing_payment(self) -> None:
+        self._override_admin()
+
+        for method in ("razorpay_card", "razorpay_upi", "manual_upi"):
+            db, state = self._make_db(payment_method=method)
+            with patch("app.api.admin_ecommerce_routes.require_configured_engine", return_value=db):
+                resp = self.client.post(
+                    f"/api/admin/orders/{state['order']['id']}/cod-collect",
+                    json={"amount_collected": 1500.0},
+                )
+                self.assertEqual(resp.status_code, 422, f"method={method}")
+
+        db_cancel, state_cancel = self._make_db(order_status="cancelled")
+        with patch("app.api.admin_ecommerce_routes.require_configured_engine", return_value=db_cancel):
+            resp = self.client.post(
+                f"/api/admin/orders/{state_cancel['order']['id']}/cod-collect",
+                json={"amount_collected": 1500.0},
+            )
+            self.assertEqual(resp.status_code, 409)
+
+        db_missing, state_missing = self._make_db(has_payment_row=False)
+        with patch("app.api.admin_ecommerce_routes.require_configured_engine", return_value=db_missing):
+            resp = self.client.post(
+                f"/api/admin/orders/{state_missing['order']['id']}/cod-collect",
+                json={"amount_collected": 1500.0},
+            )
+            self.assertEqual(resp.status_code, 409)
+            self.assertEqual(state_missing["order"]["payment_status"], "pending")
+
+    def test_delivered_status_alone_never_marks_cod_paid_and_bypass_blocked(self) -> None:
+        self._override_admin()
+        db, state = self._make_db(order_status="out_for_delivery", payment_status="pending")
+        with patch("app.api.admin_ecommerce_routes.require_configured_engine", return_value=db):
+            delivered = self.client.patch(
+                f"/api/admin/orders/{state['order']['id']}/status",
+                json={"status": "delivered"},
+            )
+            self.assertEqual(delivered.status_code, 200, delivered.text)
+            self.assertEqual(state["order"]["status"], "delivered")
+            self.assertEqual(state["order"]["payment_status"], "pending")
+
+            bypass = self.client.patch(
+                f"/api/admin/orders/{state['order']['id']}/status",
+                json={"status": "delivered", "payment_status": "paid"},
+            )
+            self.assertEqual(bypass.status_code, 422)
+            self.assertEqual(state["order"]["payment_status"], "pending")
+
+
 if __name__ == "__main__":
     unittest.main()

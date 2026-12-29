@@ -311,7 +311,27 @@ class _Conn:
             return StatefulResult([h for h in self.db.history if h["order_id"] == p["oid"]])
 
         if "from public.payments where order_id" in sql:
-            return StatefulResult([pay for pay in self.db.payments if pay["order_id"] == p["oid"]])
+            rows = [pay for pay in self.db.payments if pay["order_id"] == p["oid"]]
+            if "for update" in sql:
+                rows = [
+                    pay for pay in rows
+                    if pay["provider"] in {"cod", "manual"}
+                    and pay["payment_method"] in {"cod", "pay_at_shop"}
+                ]
+                return StatefulResult(rows[:1])
+            return StatefulResult(rows)
+
+        if "from public.payments p left join public.admin_profiles collector" in sql:
+            rows = [pay for pay in self.db.payments if pay["order_id"] == p["oid"]]
+            return StatefulResult([
+                {
+                    **pay,
+                    "collected_by": pay.get("collected_by"),
+                    "collected_by_name": "Test Owner" if pay.get("collected_by") else None,
+                    "metadata": pay.get("metadata") or {},
+                }
+                for pay in rows
+            ])
 
         if "from public.payments p" in sql and "for update of p, o" in sql:
             payment = next((pay for pay in self.db.payments if pay["id"] == p["payment_id"]), None)
@@ -359,6 +379,16 @@ class _Conn:
             return StatefulResult([])
 
         if "update public.payments set status = 'paid'" in sql:
+            if "where id = cast(:pid as uuid)" in sql:
+                pay = next((x for x in self.db.payments if x["id"] == p["pid"]), None)
+                if pay is None or pay["status"] == "paid":
+                    return StatefulResult([])
+                pay["status"] = "paid"
+                pay["collected_by"] = p["aid"]
+                pay["collected_at"] = "2026-12-29T13:00:00Z"
+                meta = json.loads(p["meta"]) if "meta" in p else {}
+                pay["metadata"] = {**(pay.get("metadata") or {}), **meta}
+                return StatefulResult([{"id": pay["id"], "collected_at": pay["collected_at"]}])
             for pay in self.db.payments:
                 if pay["order_id"] == p["oid"]:
                     pay["status"] = "paid"

@@ -1,6 +1,8 @@
+import json
 import logging
 import os
 import uuid
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +21,7 @@ from app.core.validation import (
     ORDER_STATUS_LABELS,
     VALID_ORDER_STATUSES,
     VALID_PAYMENT_STATUSES,
+    quantize_money,
     validate_uuid,
 )
 
@@ -52,6 +55,8 @@ class AdminOrderStatusUpdatePayload(BaseModel):
 
 
 class CodCollectPayload(BaseModel):
+    amount_collected: Decimal | None = Field(default=None, ge=0)
+    collection_method: str | None = Field(default=None, max_length=64)
     note: str | None = Field(default=None, max_length=300)
 
 
@@ -447,14 +452,17 @@ def admin_order_detail(
         payments = connection.execute(
             text(
                 """
-                select id::text, provider, payment_method, gateway_order_id,
-                       gateway_payment_id, amount, currency, status,
-                       refund_status, refund_reference, collected_at,
-                       utr_reference, manual_verification_status, manual_reviewed_by::text,
-                       manual_reviewed_at, manual_review_note, created_at
-                from public.payments
-                where order_id = cast(:oid as uuid)
-                order by created_at desc
+                select p.id::text, p.provider, p.payment_method, p.gateway_order_id,
+                       p.gateway_payment_id, p.amount, p.currency, p.status,
+                       p.refund_status, p.refund_reference,
+                       p.collected_by::text, collector.full_name as collected_by_name,
+                       p.collected_at, p.metadata,
+                       p.utr_reference, p.manual_verification_status, p.manual_reviewed_by::text,
+                       p.manual_reviewed_at, p.manual_review_note, p.created_at
+                from public.payments p
+                left join public.admin_profiles collector on collector.id = p.collected_by
+                where p.order_id = cast(:oid as uuid)
+                order by p.created_at desc
                 """
             ),
             {"oid": order_id},
@@ -515,6 +523,15 @@ def admin_update_order_status(
             )
 
         next_payment_status = payload.payment_status or existing["payment_status"]
+        if (
+            existing["payment_method"] in {"cod", "pay_at_shop"}
+            and payload.payment_status == "paid"
+            and existing["payment_status"] != "paid"
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="COD and Pay at Shop payment status can only be marked as paid through the payment collection action.",
+            )
         if (
             existing["payment_method"] == "manual_upi"
             and payload.payment_status is not None
@@ -679,23 +696,113 @@ def admin_record_cod_collection(
         if order is None:
             raise HTTPException(status_code=404, detail="Order not found.")
         if order["payment_method"] not in {"cod", "pay_at_shop"}:
-            raise HTTPException(status_code=422, detail="Offline collection can only be recorded for COD or Pay at Shop orders.")
+            raise HTTPException(
+                status_code=422,
+                detail="Offline collection can only be recorded for COD or Pay at Shop orders.",
+            )
+        if order["status"] == "cancelled":
+            raise HTTPException(
+                status_code=409,
+                detail="Payment collection cannot be recorded for a cancelled order.",
+            )
         if order["payment_status"] == "paid":
-            raise HTTPException(status_code=409, detail="Payment is already recorded as collected.")
+            raise HTTPException(
+                status_code=409,
+                detail="Payment is already recorded as collected.",
+            )
 
-        connection.execute(
+        payment = connection.execute(
+            text(
+                """
+                select id::text, provider, payment_method, amount, status
+                from public.payments
+                where order_id = cast(:oid as uuid)
+                  and provider in ('cod', 'manual')
+                  and payment_method in ('cod', 'pay_at_shop')
+                order by created_at desc
+                limit 1
+                for update
+                """
+            ),
+            {"oid": order_id},
+        ).mappings().first()
+        if payment is None:
+            raise HTTPException(
+                status_code=409,
+                detail="No eligible pending payment record exists for this order.",
+            )
+        if payment["status"] == "paid":
+            raise HTTPException(
+                status_code=409,
+                detail="Payment is already recorded as collected.",
+            )
+
+        expected_amount = quantize_money(
+            payment["amount"] if payment["amount"] is not None else order["total_amount"]
+        )
+        if payload.amount_collected is not None:
+            supplied_amount = quantize_money(payload.amount_collected)
+            if supplied_amount <= 0 or supplied_amount != expected_amount:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Collected amount must match the exact outstanding amount (₹{expected_amount:,.2f}).",
+                )
+
+        if order["payment_method"] == "cod":
+            raw_method = (payload.collection_method or "cash_on_delivery").strip().lower()
+            if raw_method not in {"cash_on_delivery", "cod"}:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Invalid collection method for a COD order.",
+                )
+            collection_method = "cash_on_delivery"
+            method_label = "COD"
+        else:
+            raw_method = (payload.collection_method or "pay_at_shop").strip().lower()
+            if raw_method not in {"pay_at_shop", "cash_at_shop", "upi_at_shop"}:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Invalid collection method for a Pay at Shop order.",
+                )
+            collection_method = raw_method
+            method_label = "Pay at Shop"
+
+        admin_name = admin.get("full_name") or "admin"
+        clean_note = (payload.note or "").strip() or None
+        collection_meta = {
+            "amount_collected": float(expected_amount),
+            "collection_method": collection_method,
+            "collected_by_name": admin_name,
+        }
+        if clean_note:
+            collection_meta["collection_note"] = clean_note
+
+        updated_payment = connection.execute(
             text(
                 """
                 update public.payments
                 set status = 'paid',
                     collected_by = cast(:aid as uuid),
                     collected_at = timezone('utc', now()),
+                    metadata = coalesce(metadata, '{}'::jsonb) || cast(:meta as jsonb),
                     updated_at = timezone('utc', now())
-                where order_id = cast(:oid as uuid) and provider in ('cod', 'manual')
+                where id = cast(:pid as uuid)
+                  and status <> 'paid'
+                returning id::text, collected_at
                 """
             ),
-            {"aid": admin["id"], "oid": order_id},
-        )
+            {
+                "aid": admin["id"],
+                "pid": payment["id"],
+                "meta": json.dumps(collection_meta),
+            },
+        ).mappings().first()
+        if updated_payment is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Payment is already recorded as collected.",
+            )
+
         connection.execute(
             text(
                 """
@@ -706,7 +813,12 @@ def admin_record_cod_collection(
             ),
             {"oid": order_id},
         )
-        note = (payload.note or "").strip() or f"COD payment collected by {admin.get('full_name') or 'admin'}."
+        history_note = (
+            f"{method_label} payment of ₹{expected_amount:,.2f} collected by {admin_name} "
+            f"(method: {collection_method})."
+        )
+        if clean_note:
+            history_note = f"{history_note} {clean_note}"
         connection.execute(
             text(
                 """
@@ -714,10 +826,25 @@ def admin_record_cod_collection(
                 values (cast(:oid as uuid), :status, :note, cast(:aid as uuid), 'admin')
                 """
             ),
-            {"oid": order_id, "status": order["status"], "note": note, "aid": admin["id"]},
+            {
+                "oid": order_id,
+                "status": order["status"],
+                "note": history_note[:400],
+                "aid": admin["id"],
+            },
         )
 
-    return {"status": "collected", "order_id": order_id, "payment_status": "paid"}
+    return {
+        "status": "collected",
+        "order_id": order_id,
+        "payment_id": updated_payment["id"],
+        "payment_status": "paid",
+        "amount_collected": float(expected_amount),
+        "collection_method": collection_method,
+        "collected_by": admin["id"],
+        "collected_by_name": admin_name,
+        "collected_at": updated_payment["collected_at"],
+    }
 
 
 @router.get("/api/admin/payments")
@@ -733,13 +860,16 @@ def admin_list_payments(
                        p.customer_id::text, c.full_name as customer_name, c.phone as customer_phone,
                        p.provider, p.payment_method, p.gateway_order_id,
                        p.gateway_payment_id, p.amount, p.currency, p.status,
-                       p.refund_status, p.refund_reference, p.collected_at,
+                       p.refund_status, p.refund_reference,
+                       p.collected_by::text, collector.full_name as collected_by_name,
+                       p.collected_at, p.metadata,
                        p.utr_reference, p.manual_verification_status, p.manual_reviewed_by::text,
                        p.manual_reviewed_at, p.manual_review_note,
                        reviewer.full_name as manual_reviewed_by_name, p.created_at
                 from public.payments p
                 join public.orders o on o.id = p.order_id
                 join public.customers c on c.id = p.customer_id
+                left join public.admin_profiles collector on collector.id = p.collected_by
                 left join public.admin_profiles reviewer on reviewer.id = p.manual_reviewed_by
                 order by p.created_at desc
                 limit 200
