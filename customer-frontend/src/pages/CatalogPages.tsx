@@ -5,7 +5,7 @@ import { ProductFlipCard } from '../components/ProductFlipCard'
 import { ProductPhoto } from '../components/ProductPhoto'
 import { ProductPhotoFallback } from '../components/ProductPhotoFallback'
 import { useStore } from '../context/storeContextDef'
-import { CATEGORY_REFERENCES, GALLERY_REFERENCES, type ProductCategoryReference } from '../data/catalogReferences'
+import { CATEGORY_REFERENCES, type ProductCategoryReference } from '../data/catalogReferences'
 import { getLocalProductImage } from '../data/productImages'
 import {
   getBrands,
@@ -84,31 +84,149 @@ export function CategoriesPage() {
   )
 }
 
+function getValidGalleryImageUrl(rawUrl?: string | null): string {
+  const trimmed = rawUrl?.trim()
+  if (!trimmed) return ''
+  const resolved = resolveAssetUrl(trimmed)
+  if (!resolved) return ''
+  if (resolved.startsWith('/')) return resolved
+  try {
+    const parsed = new URL(resolved)
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? resolved : ''
+  } catch {
+    return ''
+  }
+}
+
 export function GalleryPage() {
+  const [products, setProducts] = useState<Product[]>([])
+  const [categories, setCategories] = useState<Category[]>([])
+  const [selectedCategory, setSelectedCategory] = useState('')
+  const [failedImages, setFailedImages] = useState<Record<string, true>>({})
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [retryCount, setRetryCount] = useState(0)
+
+  useEffect(() => {
+    let active = true
+    Promise.allSettled([getProducts(), getCategories()])
+      .then(([productsResult, categoriesResult]) => {
+        if (!active) return
+        if (productsResult.status === 'rejected') {
+          const issue = productsResult.reason
+          setError(issue instanceof Error ? issue.message : 'Product data is unavailable.')
+          return
+        }
+        setProducts(productsResult.value)
+        setCategories(categoriesResult.status === 'fulfilled' ? categoriesResult.value : [])
+        setFailedImages({})
+        setError('')
+      })
+      .finally(() => {
+        if (active) setLoading(false)
+      })
+    return () => { active = false }
+  }, [retryCount])
+
+  const eligibleProducts = products.filter((product) => {
+    const isPublished = (product as Product & { is_active?: boolean }).is_active !== false
+    const isAvailable = product.is_available !== false
+    const imageUrl = getValidGalleryImageUrl(product.image_url)
+    return isPublished && isAvailable && Boolean(imageUrl) && !failedImages[product.id]
+  })
+
+  const eligibleCategorySlugs = new Set(
+    eligibleProducts.map((product) => product.category_slug).filter(Boolean),
+  )
+  const filterCategories = categories.filter((category) => eligibleCategorySlugs.has(category.slug))
+  const visibleProducts = selectedCategory
+    ? eligibleProducts.filter((product) => product.category_slug === selectedCategory)
+    : eligibleProducts
+
   return (
     <PageFrame className="gallery-page">
       <PageHeading
-        eyebrow="Material references"
-        title="Visual reference gallery"
-        text="Licensed illustrative product references currently available. Categories without a verified product photo use a neutral placeholder instead of an unrelated image or diagram."
+        eyebrow="Published catalogue"
+        title="Product gallery"
+        text="Photos of published, available products directly from our catalogue. Select any image to view product details."
       />
-      <div className="gallery-grid">
-        {GALLERY_REFERENCES.map((reference) => (
-          <article className="gallery-card" key={reference.slug}>
-            <ProductPhoto src={reference.image} alt={reference.imageAlt} label={reference.name} />
-            <div className="gallery-card-copy">
-              <p className="eyebrow">
-                {reference.sourceUrl ? 'Illustrative reference' : reference.image ? 'Verified product photo' : 'Photo pending'}
-              </p>
-              <h2>{reference.name}</h2>
-              <p>{reference.description}</p>
-              {reference.sourceUrl && reference.sourceName ? (
-                <a href={reference.sourceUrl} target="_blank" rel="noreferrer">Source: {reference.sourceName}</a>
-              ) : <span className="pending-note">{reference.note}</span>}
+      {loading ? <div className="loading-panel">Loading product images...</div> : error ? (
+        <div className="empty-state" role="alert">
+          <p className="error-text">Product data could not be loaded: {error}</p>
+          <button className="secondary-action dark-outline" type="button" onClick={() => {
+            setLoading(true)
+            setError('')
+            setRetryCount((count) => count + 1)
+          }}>Retry</button>
+        </div>
+      ) : eligibleProducts.length === 0 ? (
+        <div className="empty-state">
+          <p className="eyebrow">Product gallery</p>
+          <h2>Product images coming soon</h2>
+        </div>
+      ) : (
+        <>
+          {filterCategories.length > 1 ? (
+            <div className="gallery-filters" role="group" aria-label="Filter gallery by category">
+              <button
+                type="button"
+                className={selectedCategory === '' ? 'gallery-filter-btn active' : 'gallery-filter-btn'}
+                aria-pressed={selectedCategory === ''}
+                onClick={() => setSelectedCategory('')}
+              >
+                All
+              </button>
+              {filterCategories.map((category) => (
+                <button
+                  key={category.id}
+                  type="button"
+                  className={selectedCategory === category.slug ? 'gallery-filter-btn active' : 'gallery-filter-btn'}
+                  aria-pressed={selectedCategory === category.slug}
+                  onClick={() => setSelectedCategory(category.slug)}
+                >
+                  {category.name}
+                </button>
+              ))}
             </div>
-          </article>
-        ))}
-      </div>
+          ) : null}
+          {visibleProducts.length === 0 ? (
+            <div className="empty-state">
+              <p className="eyebrow">Product gallery</p>
+              <h2>Product images coming soon</h2>
+            </div>
+          ) : (
+            <div className="gallery-grid">
+              {visibleProducts.map((product) => {
+                const imageUrl = getValidGalleryImageUrl(product.image_url)
+                return (
+                  <article className="gallery-card gallery-product-card" key={product.id}>
+                    <NavLink
+                      className="gallery-card-link"
+                      to={`/products/${encodeURIComponent(product.id)}`}
+                      aria-label={`View details for ${product.product_name}`}
+                    >
+                      <div className="gallery-card-media">
+                        <img
+                          src={imageUrl}
+                          alt={product.product_name}
+                          loading="lazy"
+                          decoding="async"
+                          onError={() => {
+                            setFailedImages((current) => (
+                              current[product.id] ? current : { ...current, [product.id]: true }
+                            ))
+                          }}
+                        />
+                      </div>
+                      <h2 className="gallery-card-title">{product.product_name}</h2>
+                    </NavLink>
+                  </article>
+                )
+              })}
+            </div>
+          )}
+        </>
+      )}
     </PageFrame>
   )
 }
