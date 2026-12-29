@@ -75,9 +75,17 @@ export function CheckoutPage() {
 
   const [preview, setPreview] = useState<CheckoutPreview | null>(null)
   const [fallbackConfig, setFallbackConfig] = useState<CheckoutConfig | null>(null)
-  const [loadingPreview, setLoadingPreview] = useState(false)
+  const [resolvedPreviewKey, setResolvedPreviewKey] = useState('')
   const [error, setError] = useState('')
   const [placing, setPlacing] = useState(false)
+  const [savedPlacedOrder, setSavedPlacedOrder] = useState<{
+    id: string
+    order_number: string
+    access_token: string
+    email_status?: string
+    email_sent?: boolean
+    requires_online_payment?: boolean
+  } | null>(null)
 
   const [idempotencyKey] = useState(() => {
     if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID()
@@ -101,15 +109,28 @@ export function CheckoutPage() {
     }))
   }, [isBuyNow, buyNowSelection, cart.items])
 
+  const configSubtotal = useMemo(() => {
+    if (isBuyNow && buyNowSelection) {
+      return Number(buyNowSelection.product.price ?? 0) * buyNowSelection.quantity
+    }
+    return cart.subtotal
+  }, [isBuyNow, buyNowSelection, cart.subtotal])
+
   useEffect(() => {
     let active = true
-    getCheckoutConfig(pinCode.trim() || undefined, deliveryMethod, cart.subtotal)
+    getCheckoutConfig(pinCode.trim() || undefined, deliveryMethod, configSubtotal)
       .then((cfg) => {
         if (active) setFallbackConfig(cfg)
       })
       .catch(() => null)
     return () => { active = false }
-  }, [pinCode, deliveryMethod, cart.subtotal])
+  }, [pinCode, deliveryMethod, configSubtotal])
+
+  const previewKey = useMemo(
+    () => JSON.stringify({ checkoutItems, deliveryMethod, pin: pinCode.trim() }),
+    [checkoutItems, deliveryMethod, pinCode],
+  )
+  const loadingPreview = checkoutItems.length > 0 && resolvedPreviewKey !== previewKey
 
   useEffect(() => {
     if (checkoutItems.length === 0) return
@@ -121,25 +142,29 @@ export function CheckoutPage() {
     })
       .then((data) => {
         if (!active) return
-        setError('')
         setPreview(data)
         if (!data.delivery_options.some((d) => d.id === deliveryMethod && d.eligible)) {
           const firstEligible = data.delivery_options.find((d) => d.eligible)
           if (firstEligible) setDeliveryMethod(firstEligible.id)
         }
-        if (!paymentMethod || !data.payment_options.some((p) => p.id === paymentMethod && p.eligible)) {
-          const firstPay = data.payment_options.find((p) => p.eligible)
-          setPaymentMethod(firstPay?.id ?? '')
-        }
+        setPaymentMethod((current) => {
+          if (current && data.payment_options.some((p) => p.id === current && p.eligible)) {
+            return current
+          }
+          return data.payment_options.find((p) => p.eligible)?.id ?? ''
+        })
       })
       .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : 'Could not validate checkout preview.')
+        if (active) {
+          setPreview(null)
+          setError(err instanceof Error ? err.message : 'Could not validate checkout preview.')
+        }
       })
       .finally(() => {
-        if (active) setLoadingPreview(false)
+        if (active) setResolvedPreviewKey(previewKey)
       })
     return () => { active = false }
-  }, [checkoutItems, deliveryMethod, pinCode, paymentMethod])
+  }, [checkoutItems, deliveryMethod, pinCode, previewKey])
 
   if (checkoutItems.length === 0) {
     return (
@@ -241,50 +266,65 @@ export function CheckoutPage() {
 
     setPlacing(true)
     try {
-      const order = await placeOrder({
-        customer: {
-          full_name: fullName.trim(),
-          email: email.trim().toLowerCase(),
-          phone: cleanPhone,
-        },
-        address: hasAddress
-          ? {
-              house_building: houseBuilding.trim(),
-              street: street.trim(),
-              area: area.trim() || null,
-              city: city.trim(),
-              district: district.trim() || null,
-              state: stateName.trim(),
-              pin_code: cleanPin,
-              delivery_instructions: deliveryInstructions.trim() || null,
-            }
-          : null,
-        items: checkoutItems,
-        delivery_method: deliveryMethod,
-        payment_method: paymentMethod,
-        utr_reference: paymentMethod === 'manual_upi' ? utrReference.trim() : null,
-        notes: notes.trim() || null,
-        idempotency_key: idempotencyKey,
-      })
+      let activeOrder = savedPlacedOrder
+      if (!activeOrder) {
+        const order = await placeOrder({
+          customer: {
+            full_name: fullName.trim(),
+            email: email.trim().toLowerCase(),
+            phone: cleanPhone,
+          },
+          address: hasAddress
+            ? {
+                house_building: houseBuilding.trim(),
+                street: street.trim(),
+                area: area.trim() || null,
+                city: city.trim(),
+                district: district.trim() || null,
+                state: stateName.trim(),
+                pin_code: cleanPin,
+                delivery_instructions: deliveryInstructions.trim() || null,
+              }
+            : null,
+          items: checkoutItems,
+          delivery_method: deliveryMethod,
+          payment_method: paymentMethod,
+          utr_reference: paymentMethod === 'manual_upi' ? utrReference.trim() : null,
+          notes: notes.trim() || null,
+          idempotency_key: idempotencyKey,
+        })
 
-      const token = order.access_token || ''
-      if (token) {
-        saveRecentOrder({
+        const token = order.access_token || ''
+        if (token) {
+          saveRecentOrder({
+            id: order.id,
+            order_number: order.order_number,
+            access_token: token,
+            created_at: order.created_at,
+            total_amount: Number(order.total_amount),
+            email_status: order.email_status,
+          })
+        }
+        activeOrder = {
           id: order.id,
           order_number: order.order_number,
           access_token: token,
-          created_at: order.created_at,
-          total_amount: Number(order.total_amount),
           email_status: order.email_status,
-        })
+          email_sent: order.email_sent,
+          requires_online_payment: order.requires_online_payment,
+        }
+        if (token) {
+          setSavedPlacedOrder(activeOrder)
+        }
       }
 
-      if (order.requires_online_payment && token) {
+      const token = activeOrder.access_token
+      if (activeOrder.requires_online_payment && token) {
         const loaded = await loadRazorpayScript()
         if (!loaded || !window.Razorpay) {
           throw new Error('Razorpay checkout script could not be loaded. Use Track Order with your order number to retry.')
         }
-        const rzOrder = await createRazorpayOrder(order.id, token)
+        const rzOrder = await createRazorpayOrder(activeOrder.id, token)
         await new Promise<void>((resolve, reject) => {
           const rzp = new window.Razorpay!({
             key: rzOrder.key_id,
@@ -305,7 +345,7 @@ export function CheckoutPage() {
             }) => {
               try {
                 await verifyRazorpayPayment({
-                  order_id: order.id,
+                  order_id: activeOrder!.id,
                   access_token: token,
                   razorpay_order_id: resp.razorpay_order_id,
                   razorpay_payment_id: resp.razorpay_payment_id,
@@ -331,9 +371,9 @@ export function CheckoutPage() {
       } else {
         clearLocalCart()
       }
-      navigate(`/order-confirmation/${order.id}?token=${encodeURIComponent(token)}`, {
+      navigate(`/order-confirmation/${activeOrder.id}?token=${encodeURIComponent(token)}`, {
         replace: true,
-        state: { emailStatus: order.email_status, emailSent: order.email_sent },
+        state: { emailStatus: activeOrder.email_status, emailSent: activeOrder.email_sent },
       })
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Order could not be placed.')
